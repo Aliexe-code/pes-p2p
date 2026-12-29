@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pescoop — Master League together</title>
+<style>
+:root{--bg:#07130c;--card:#0e2417;--card2:#12301e;--line:#1f4a2e;--text:#eafff1;--muted:#9fd3ae;--green:#2ee66b;--amber:#ffc53d;--red:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;color:var(--text);
+background:radial-gradient(1200px 600px at 50% -10%,#14532d 0,var(--bg) 60%);min-height:100vh}
+main{max-width:880px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:34px;margin:8px 0 4px}h1 span{color:var(--green)}
+.sub{color:var(--muted);margin:0 0 24px;font-size:17px}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);
+border-radius:20px;padding:22px;margin:16px 0;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.card h2{margin:0 0 12px;font-size:20px}
+.hero{text-align:center;padding:34px 22px}
+.hero .state{font-size:30px;font-weight:800;margin:6px 0}
+.hero .hint{color:var(--muted);font-size:17px;margin-bottom:20px}
+.big{display:block;width:100%;min-height:76px;font-size:24px;font-weight:800;border:0;border-radius:18px;
+cursor:pointer;background:var(--green);color:#04150a;transition:transform .08s}
+.big:active{transform:scale(.985)}.big:disabled{background:#33513d;color:#b9d8c2;cursor:not-allowed}
+.big.finish{background:var(--amber);color:#241a00}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:640px){.row{grid-template-columns:1fr}}
+.btn{width:100%;min-height:60px;font-size:19px;font-weight:700;border-radius:16px;border:1px solid var(--line);
+background:#0a1f12;color:var(--text);cursor:pointer}.btn:hover{border-color:var(--green)}
+input{width:100%;min-height:56px;font-size:18px;border-radius:14px;border:1px solid var(--line);
+background:#071a0e;color:var(--text);padding:0 16px;margin:6px 0 14px}
+label{font-weight:700}small{color:var(--muted);display:block;margin:-8px 0 14px}
+ul{margin:0;padding-left:22px;font-size:17px;line-height:1.7}
+.check{display:flex;gap:12px;align-items:flex-start;font-size:17px;padding:8px 0}
+.check input{width:26px;height:26px;min-height:26px;margin:2px 0 0;accent-color:var(--green)}
+.ok{color:var(--green)}.miss{color:var(--amber)}
+#toast{white-space:pre-line;display:none;background:#0a2e17;border:1px solid var(--green);border-radius:16px;
+padding:16px 20px;font-size:18px;margin:16px 0}
+#toast.err{border-color:var(--red);background:#2e0f0f}
+.mono{font-family:ui-monospace,Consolas,monospace;color:var(--muted);font-size:15px}
+a{color:var(--green)}
+</style></head><body><main>
+<h1>⚽ pes<span>coop</span></h1>
+<p class="sub">One Master League career, two friends, same team.</p>
+<div id="toast" role="status"></div>
+<div id="app">Loading…</div>
+</main>
+<script>
+const TOKEN="__TOKEN__";
+const app=document.getElementById('app'),toast=document.getElementById('toast');
+function show(msg,err){toast.textContent=msg;toast.className=err?'err':'';toast.style.display='block';
+ clearTimeout(show.t);show.t=setTimeout(()=>toast.style.display='none',7000)}
+async function api(path,body){const r=await fetch(path,{method:'POST',
+ headers:{'Content-Type':'application/json','X-Pescoop-Token':TOKEN},body:JSON.stringify(body||{})});
+ const d=await r.json();if(!r.ok)throw new Error(d.error||'Something went wrong');return d}
+async function act(path,body){try{const d=await api(path,body);show(d.message||'Done');render()}
+ catch(e){show(e.message,true);render()}}
+async function actSession(path){try{const d=await api(path,{});
+ show(d.message+'\n'+(d.checklist||[]).join('\n'));render()}
+ catch(e){show(e.message,true);render()}}
+async function netCreate(){try{const d=await api('/api/netplay/create',{});
+ show(d.message);render()}catch(e){show(e.message,true)}}
+async function netJoin(){const code=document.getElementById('roomcode').value.trim();
+ try{const d=await api('/api/netplay/join',{code});show(d.message);render()}
+ catch(e){show(e.message,true)}}
+async function netStop(){await act('/api/netplay/stop')}
+function netCard(st){const n=st.netplay;
+ if(n)return`<h2>🌐 Match together — direct connection</h2>
+  <p class="${n.connected?'ok':'miss'}">${n.connected?'🟢':'🟡'} ${esc(n.message)}</p>
+  ${n.room_code?`<p>Room code: <b class="mono" style="font-size:20px">${esc(n.room_code)}</b></p>`:''}
+  <p class="mono">Ping ${Math.round(n.ping_ms)} ms · jitter ${Math.round(n.jitter_ms||0)} ms ·
+  lockstep delay ${n.delay_frames} frames · redundancy ${n.redundancy||8} ·
+  inputs in ${n.frames_in} / out ${n.frames_out} · buffer ${n.jitter_depth}</p>
+  <p>Both load the same Master League in PES 2013, same team: creator is player 1, joiner is player 2.</p>
+  <button class="btn" onclick="netStop()">Disconnect</button>`;
+ return`<h2>🌐 Match together — direct connection</h2>
+  <p>No streaming, no third-party app: pescoop connects your two games directly.
+  One of you creates a room, the other joins with the code. Same team, player 1 + player 2.</p>
+  <button class="btn" onclick="netCreate()">Create room</button>
+  <label style="display:block;margin-top:16px">Or join your friend's room</label>
+  <input id="roomcode" placeholder="PES-XXXX…" autocomplete="off">
+  <button class="btn" onclick="netJoin()">Join room</button>
+  <p class="mono">Room codes carry the creator's public address (STUN + NAT hole punching),
+  so no port forwarding is usually needed. Can't connect? Same pescoop version → firewall
+  allows pescoop → wired connection → forward UDP ${27513} on the creator's router.
+  See docs/low-latency.md for the lowest-latency setup.</p>`}
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function setupView(){app.innerHTML=`
+ <section class="card"><h2>👋 First time here — 1 minute setup</h2>
+ <label>Your name</label><input id="player" placeholder="e.g. Ali" autocomplete="name">
+ <label>PES 2013 save folder</label><input id="save" placeholder="C:\\Users\\You\\Documents\\KONAMI\\Pro Evolution Soccer 2013\\save">
+ <small>Where your Master League save lives.</small>
+ <label>Shared folder with your friend</label><input id="sync" placeholder="Same folder you both sync (Syncthing / Drive)">
+ <small>Leave empty to use the save folder itself.</small>
+ <button class="big" onclick="doSetup()">Save and start</button></section>`}
+async function doSetup(){await act('/api/init',{player:player.value.trim(),
+ save_dir:save.value.trim(),sync_dir:sync.value.trim()})}
+
+function hero(st){
+ if(st.turn==='mine')return`<div class="state">🟢 Your session, ${esc(st.player)}</div>
+  <p class="hint">${esc(st.session)}</p>
+  <button class="big finish" onclick="actSession('/api/session/finish')">✔ Finish session</button>
+  <p class="hint">Backs up, shares your career, releases the turn — one click.</p>`;
+ if(st.turn==='theirs')return`<div class="state">⏳ ${esc(st.lock_owner)} is playing</div>
+  <p class="hint">${esc(st.session)} Don't open the career until they finish — you'd overwrite each other.</p>
+  <button class="big" disabled>Wait for your friend</button>`;
+ if(st.turn==='stale')return`<div class="state">🕰️ ${esc(st.lock_owner)} forgot to finish</div>
+  <p class="hint">${esc(st.session)}</p>
+  <button class="big" onclick="actSession('/api/session/start')">▶ Start session (take over)</button>`;
+ return`<div class="state">⚪ Nobody is playing</div>
+  <p class="hint">${esc(st.session)}</p>
+  <button class="big" onclick="actSession('/api/session/start')">▶ Start session</button>
+  <p class="hint">Backs up your save, pulls the latest shared career, takes the turn — one click.</p>`}
+
+async function render(){
+ const st=await (await fetch('/api/status')).json();
+ if(!st.configured)return setupView();
+ const career=st.career||{saves:[],last_backup:'',sync_message:''};
+ const files=(career.saves||[]).map(f=>`<li><b>${esc(f.name)}</b> · ${esc(f.size)} · saved ${esc(f.age)}
+   <span class="mono">#${esc(f.hash)}</span>${(f.warnings||[]).map(w=>`<br><span class="miss">⚠ ${esc(w)}</span>`).join('')}</li>`).join('')
+   ||'<li>No career save yet — create the Master League in PES first.</li>';
+ const doctor=(st.doctor||[]).map(c=>`<li class="${c.ok?'ok':'miss'}">${c.ok?'✔':'⚠'} ${esc(c.name)} — <span class="mono">${esc(c.detail)}</span></li>`).join('');
+ app.innerHTML=`
+ <section class="card hero">${hero(st)}</section>
+ <div class="row">
+  <section class="card"><h2>💾 Career save</h2><ul>${files}</ul>
+   <p>🛟 Last backup: ${esc(career.last_backup)}</p>
+   <p class="${career.sync_state==='in-sync'?'ok':'miss'}">🔄 ${esc(career.sync_message)}</p>
+   <p class="mono">${esc(st.save_dir)}</p></section>
+  <section class="card">${netCard(st)}</section>
+ </div>
+ <div class="row">
+  <section class="card"><h2>🛟 Backup</h2>
+   <p>Before a derby, transfer deadline, or season end.</p>
+   <input id="label" placeholder="Label (optional) e.g. before-derby">
+   <button class="btn" onclick="act('/api/backup',{label:label.value.trim()})">Back up now</button></section>
+  <section class="card"><h2>🔄 Sync check</h2>
+   <p>After your friend's session, confirm your career matches the shared folder before playing.</p>
+   <button class="btn" onclick="act('/api/sync-check')">Check sync</button></section>
+ </div>
+ <section class="card"><h2>✅ Session checklist</h2>
+  ${[['Start session above (pulls latest career + takes turn)',st.turn==='mine'],
+    ['Create or join a room above (direct P2P, no streaming)',!!(st.netplay&&st.netplay.connected)],
+    ['Both open PES 2013, same patch, load the same career',false],
+    ['Same team: creator player 1, joiner player 2, controllers plugged in',false],
+    ['Play — save in-game when done',false],
+    ['Close PES, then Finish session above (shares career + releases turn)',false],
+    ['Wait for syncing to finish before your friend starts',false]].map(([x,done])=>
+   `<label class="check"><input type="checkbox" ${done?'checked':''}> ${x}</label>`).join('')}</section>
+ <section class="card"><h2>🩺 Setup health</h2><ul>${doctor}</ul></section>`;
+}
+render();setInterval(()=>{if(document.activeElement&&document.activeElement.tagName==='INPUT')return;render()},5000);
+</script></body></html>

@@ -1,0 +1,77 @@
+# PROGRESS
+
+## 2026-12-30
+
+- Lowest-latency netplay slice (TDD): STUN same-socket discovery
+  (configurable servers, XOR-MAPPED-ADDRESS codec, fake-server
+  tests, public room code + local fallback message), hello
+  retransmit/reply hole punch + 250ms ping keepalive (fixed
+  latent both-sides-reply hello storm), RTT EWMA + RFC 3550
+  jitter -> jitter-aware DelayFrames, stats jitter/redundancy,
+  DSCP EF build-tagged linux/windows stdlib syscall, buffers
+  256K->64K, adaptive redundancy 8->4, docs/low-latency.md.
+  Sandbox blocks sendto on unconnected UDP: EPERM fallback
+  reopens connected socket on same local address (same NAT
+  mapping); primary path is same-socket WriteToUDP.
+  VERSION untouched.
+
+- PIVOT: direct P2P netplay, streaming dropped entirely (Ali:
+  connection from the application itself, no third party; grill
+  yes-to-all locked in CONTEXT.md + ADR-0001). Built prototype:
+  internal/netplay UDP codec/redundancy/jitter/lockstep delay/
+  room codes/ping/recorder-checkpoints, GUI connect screen,
+  CLI netplay, doctor ViGEmBus/XInput/PES. TDD + benchmarks.
+  Next: virtual controller injection (ticket 02), determinism
+  spike on two PCs (ticket 03). Save/session sync kept.
+
+- Session automation slice: Start/Finish one-click (GUI hero
+  buttons + CLI start/finish), baseline-hash conflict guard,
+  backup-before-overwrite, atomic parallel pull/push with hash
+  verification, checklist + summary. Concurrency: bounded pools
+  (4), context cancellation end to end, leak test, race tests,
+  hot-path benchmarks. VERSION untouched; still waiting on repo
+  push + Rubylight/Nightjar latency test.
+
+- Save-file intelligence slice: read-only FL*.bin/EDIT.bin parser
+  (kind/size/age/hash/header/warnings), parallel byte-range diff,
+  experimental funds candidate scan, GUI career card (age/size/
+  hash, last backup, sync freshness), CLI inspect/diff-saves/
+  funds-scan, friendly errors, TDD. Repo push checklist at
+  docs/repo-push-checklist.md. Still not pushed: waiting on Ali
+  creating Aliexe-code/pes-coop + Rubylight/Nightjar latency test.
+
+- Streaming stack changed: Ali rejected Parsec, targeting
+  low-latency Rust open source. Primary now Rubylight (host) +
+  Nightjar (guest) over Tailscale; Sunshine+Moonlight fallback.
+  Doctor/GUI/README updated, TDD. No VERSION bump.
+
+- Project started. Design agreed: host creates the Master League
+  career; friend joins matches via Parsec (Sunshine+Moonlight as the
+  open-source alternative) controlling players on the same team;
+  career between matches via synced save folder + turn lock; joint
+  transfer/tactics decisions when both online.
+- Go chosen over Rust: companion is sync/lock/hash work, single
+  Windows binary; streaming already solved externally.
+- v0.1.0 scaffold, TDD: `pescoop` CLI with `init`, `lock`/`unlock`
+  (owner + timestamp, 6h stale takeover), `status`, `backup` (dated
+  FL*.bin/EDIT.bin copy + hash manifest), `sync-check` (SHA-256
+  compare), `doctor` (save dir + Parsec/Sunshine hints). Stdlib only.
+- README (architecture, session flow, safety rules), AGENTS.md
+  (Matt Pocock workflow), Makefile `ci`, GitHub Actions workflow.
+- Not pushed: no GitHub repo yet. Next: Ali + friend Parsec latency
+  test in one friendly match, then create repo and sync setup.
+
+## 2026-12-30 — CI/CD, concurrency, friendly errors (v0.2.0)
+- VERSION file + auto-tag release workflow + GoReleaser Windows-only
+  exe zip + checksums; CI Ubuntu/Windows, race, staticcheck,
+  govulncheck, coverage, Dependabot.
+- Bounded parallel hashing/backup/compare/doctor probes.
+- Every error says problem + fix. Unit + integration (two-player
+  cycle) + GUI e2e tests, edge cases covered, not overengineered.
+
+## 2026-12-30 — GUI dashboard
+- Embedded local web UI (stdlib, zero deps): double-click exe opens
+  dashboard; setup form first run; giant turn button; backup,
+  sync-check, doctor, Parsec hint, session checklist. 127.0.0.1 +
+  per-run POST token. Handler TDD tests; screenshot waived here
+  (headless Chromium blocked by policy), Ali verifies on Windows.

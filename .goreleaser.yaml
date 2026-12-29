@@ -1,0 +1,22 @@
+# Windows .exe only: both players are on Windows. Keep it simple.
+version: 2
+project_name: pescoop
+builds:
+  - main: ./cmd/pescoop
+    binary: pescoop
+    env: [CGO_ENABLED=0]
+    goos: [windows]
+    goarch: [amd64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X pescoop/internal/version.Version={{.Version}}"]
+archives:
+  - formats: [zip]
+    name_template: "pescoop_{{.Version}}_windows_amd64"
+checksum:
+  name_template: "checksums.txt"
+release:
+  github:
+    owner: Aliexe-code
+    name: pes-coop
+changelog:
+  use: github

@@ -1,0 +1,49 @@
+package web
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNetplayCreateJoinStopViaGUI(t *testing.T) {
+	host, _ := setup(t)
+	guest, _ := setup(t)
+	// Port 0 in tests; room code carries the real port. Creator IP
+	// will be a LAN address, so join via code may not loop back in
+	// CI sandboxes: assert create + code + status, and join error
+	// is friendly if unreachable. Full UDP exchange is covered in
+	// internal/netplay loopback tests.
+	rec := post(t, host, "/api/netplay/create", `{"port":0,"stun":"off"}`, true)
+	if rec.Code != 200 {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Message string `json:"message"`
+		Netplay struct {
+			RoomCode string `json:"room_code"`
+			Role     string `json:"role"`
+		} `json:"netplay"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(created.Netplay.RoomCode, "PES-") || created.Netplay.Role != "creator" {
+		t.Fatalf("created %+v", created)
+	}
+	rec = get(t, host, "/api/status")
+	if !strings.Contains(rec.Body.String(), created.Netplay.RoomCode) {
+		t.Fatalf("status missing room code: %s", rec.Body.String())
+	}
+	// Bad code: friendly error, no crash.
+	rec = post(t, guest, "/api/netplay/join", `{"code":"hello"}`, true)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Fix:") {
+		t.Fatalf("bad join: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = post(t, host, "/api/netplay/stop", `{}`, true)
+	if rec.Code != 200 {
+		t.Fatalf("stop: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = time.Now
+}

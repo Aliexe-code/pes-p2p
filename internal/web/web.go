@@ -1,0 +1,384 @@
+// Package web is the pescoop GUI surface: an embedded single-page
+// dashboard served on 127.0.0.1 only. Same core as the CLI; the
+// friend never sees a terminal. POSTs need a per-run token so other
+// local web pages cannot drive the tool (CSRF guard).
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"pescoop/internal/coop"
+	"pescoop/internal/netplay"
+	"pescoop/internal/version"
+)
+
+//go:embed static/index.html
+var indexHTML string
+
+type Server struct {
+	configPath string
+	token      string
+	now        func() time.Time
+	netMu      sync.Mutex
+	peer       *netplay.Peer
+}
+
+func New(configPath string) *Server {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return &Server{configPath: configPath, token: hex.EncodeToString(b), now: time.Now}
+}
+
+// Status is the dashboard state in plain language.
+type Status struct {
+	Configured bool           `json:"configured"`
+	Version    string         `json:"version"`
+	Player     string         `json:"player,omitempty"`
+	SaveDir    string         `json:"save_dir,omitempty"`
+	SyncDir    string         `json:"sync_dir,omitempty"`
+	Turn       string         `json:"turn,omitempty"`    // free | mine | theirs | stale
+	Session    string         `json:"session,omitempty"` // plain-language session state
+	LockOwner  string         `json:"lock_owner,omitempty"`
+	LockSince  string         `json:"lock_since,omitempty"`
+	Files      []FileInfo     `json:"files,omitempty"`
+	Career     *CareerCard    `json:"career,omitempty"`
+	Doctor     []coop.Check   `json:"doctor,omitempty"`
+	Netplay    *netplay.Stats `json:"netplay,omitempty"`
+}
+
+// CareerCard is the save-intelligence card in plain language.
+type CareerCard struct {
+	Saves       []CareerFile `json:"saves"`
+	LastBackup  string       `json:"last_backup"`
+	SyncState   string       `json:"sync_state"`
+	SyncMessage string       `json:"sync_message"`
+}
+
+type CareerFile struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Size     string   `json:"size"`
+	Age      string   `json:"age"`
+	Hash     string   `json:"hash"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+type FileInfo struct {
+	Name string `json:"name"`
+	Hash string `json:"hash"`
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.dashboard)
+	mux.HandleFunc("GET /api/status", s.status)
+	mux.HandleFunc("POST /api/init", s.guard(s.init))
+	mux.HandleFunc("POST /api/session/start", s.guard(s.session(true)))
+	mux.HandleFunc("POST /api/session/finish", s.guard(s.session(false)))
+	mux.HandleFunc("POST /api/lock", s.guard(s.lock(true)))
+	mux.HandleFunc("POST /api/unlock", s.guard(s.lock(false)))
+	mux.HandleFunc("POST /api/backup", s.guard(s.backup))
+	mux.HandleFunc("POST /api/sync-check", s.guard(s.syncCheck))
+	mux.HandleFunc("POST /api/netplay/create", s.guard(s.netplayCreate))
+	mux.HandleFunc("POST /api/netplay/join", s.guard(s.netplayJoin))
+	mux.HandleFunc("POST /api/netplay/stop", s.guard(s.netplayStop))
+	return mux
+}
+
+// ListenAndServe binds loopback only and serves until error.
+// addr may be "127.0.0.1:0" for a free port; onReady gets the URL.
+func (s *Server) ListenAndServe(addr string, onReady func(url string)) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	if onReady != nil {
+		onReady("http://" + ln.Addr().String() + "/")
+	}
+	return http.Serve(ln, s.Handler())
+}
+
+func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Pescoop-Token") != s.token {
+			writeJSON(w, 403, map[string]string{"error": "bad token - reload the dashboard"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, strings.Replace(indexHTML, "__TOKEN__", s.token, 1))
+}
+
+func (s *Server) config() (coop.Config, bool) {
+	cfg, err := coop.LoadConfig(s.configPath)
+	return cfg, err == nil
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := s.config()
+	if !ok {
+		writeJSON(w, 200, Status{Configured: false, Version: version.Current()})
+		return
+	}
+	st := Status{Configured: true, Version: version.Current(), Player: cfg.Player, SaveDir: cfg.SaveDir, SyncDir: cfg.SyncDir, Turn: "free"}
+	if lk, held, err := coop.ReadLock(cfg.SyncDir); err == nil && held {
+		st.LockOwner = lk.Owner
+		st.LockSince = lk.AcquiredAt.Format("15:04, 2 Jan")
+		switch {
+		case lk.Stale(s.now()):
+			st.Turn = "stale"
+		case lk.Owner == cfg.Player:
+			st.Turn = "mine"
+		default:
+			st.Turn = "theirs"
+		}
+	}
+	if m, err := coop.ManifestFor(cfg.SaveDir, s.now()); err == nil {
+		names := make([]string, 0, len(m.Files))
+		for n := range m.Files {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			st.Files = append(st.Files, FileInfo{n, m.Files[n][:12]})
+		}
+	}
+	if sum, err := coop.CareerSummaryFor(cfg, s.now()); err == nil {
+		card := &CareerCard{SyncState: sum.SyncState, SyncMessage: sum.SyncMessage,
+			LastBackup: "none yet — back up before the next big match"}
+		if sum.LastBackup != nil {
+			card.LastBackup = sum.LastBackup.Name + " (" + coop.HumanAge(sum.LastBackup.Age) + ")"
+		}
+		for _, sv := range sum.Saves {
+			card.Saves = append(card.Saves, CareerFile{sv.Name, sv.Kind,
+				coop.HumanSize(sv.Size), coop.HumanAge(sv.Age), sv.Hash[:12], sv.Warnings})
+		}
+		st.Career = card
+	}
+	switch st.Turn {
+	case "mine":
+		st.Session = "Your session is running since " + st.LockSince + ". Save in-game, close PES, then Finish session."
+	case "theirs":
+		st.Session = st.LockOwner + " is in a session since " + st.LockSince + ". Wait for them to Finish session."
+	case "stale":
+		st.Session = st.LockOwner + " forgot to Finish session (since " + st.LockSince + "). You can start and take over."
+	default:
+		st.Session = "No session running. Press Start session and the latest career is pulled for you."
+	}
+	st.Doctor = coop.Doctor(cfg)
+	s.netMu.Lock()
+	if s.peer != nil {
+		stats := s.peer.Stats()
+		st.Netplay = &stats
+	}
+	s.netMu.Unlock()
+	writeJSON(w, 200, st)
+}
+
+func (s *Server) init(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Player  string `json:"player"`
+		SaveDir string `json:"save_dir"`
+		SyncDir string `json:"sync_dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Player == "" || in.SaveDir == "" {
+		writeJSON(w, 400, map[string]string{"error": "Your name and the save folder are both needed."})
+		return
+	}
+	if info, err := os.Stat(in.SaveDir); err != nil || !info.IsDir() {
+		writeJSON(w, 400, map[string]string{"error": "That save folder does not exist. On Windows it is Documents\\KONAMI\\Pro Evolution Soccer 2013\\save"})
+		return
+	}
+	cfg := coop.Config{Player: in.Player, SaveDir: in.SaveDir, SyncDir: in.SyncDir}
+	if err := coop.SaveConfig(s.configPath, cfg); err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]string{"message": "All set, " + in.Player + "!"})
+}
+
+func (s *Server) lock(acquire bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg, ok := s.config()
+		if !ok {
+			writeJSON(w, 400, map[string]string{"error": "Set up first."})
+			return
+		}
+		if acquire {
+			if _, err := coop.AcquireLock(cfg.SyncDir, cfg.Player, s.now(), false); err != nil {
+				writeJSON(w, 409, map[string]string{"error": "Your friend is playing right now. Wait for them to finish, or ask them to release the turn."})
+				return
+			}
+			writeJSON(w, 200, map[string]string{"message": "The career is yours. Play, save in-game, wait for sync, then Finish my turn."})
+			return
+		}
+		if err := coop.ReleaseLock(cfg.SyncDir, cfg.Player, false); err != nil {
+			writeJSON(w, 409, map[string]string{"error": "Only the player who took the turn can finish it."})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"message": "Turn finished. Your friend can play now."})
+	}
+}
+
+func (s *Server) backup(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := s.config()
+	if !ok {
+		writeJSON(w, 400, map[string]string{"error": "Set up first."})
+		return
+	}
+	var in struct {
+		Label string `json:"label"`
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	dest, m, err := coop.Backup(cfg.SaveDir, filepath.Join(cfg.SyncDir, "backups"), in.Label, s.now())
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "Backup failed: " + err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"message": fmt.Sprintf("Backup saved (%d files). You can relax.", len(m.Files)),
+		"path":    dest,
+	})
+}
+
+func (s *Server) syncCheck(w http.ResponseWriter, r *http.Request) {
+	cfg, ok := s.config()
+	if !ok {
+		writeJSON(w, 400, map[string]string{"error": "Set up first."})
+		return
+	}
+	var in struct {
+		Against string `json:"against"`
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	if in.Against == "" {
+		in.Against = cfg.SyncDir
+	}
+	diffs, err := coop.CompareDirs(cfg.SaveDir, in.Against)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "Could not compare: " + err.Error()})
+		return
+	}
+	msg := "In sync. Your career matches the shared folder."
+	if len(diffs) > 0 {
+		msg = "Not in sync yet. Wait for syncing to finish before playing."
+	}
+	writeJSON(w, 200, map[string]any{"in_sync": len(diffs) == 0, "diffs": diffs, "message": msg})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) session(start bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg, ok := s.config()
+		if !ok {
+			writeJSON(w, 400, map[string]string{"error": "Set up first, then Start session."})
+			return
+		}
+		var in struct {
+			Force bool `json:"force"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		var sum coop.SessionSummary
+		var err error
+		if start {
+			sum, err = coop.StartSession(r.Context(), cfg, s.now(), in.Force)
+		} else {
+			sum, err = coop.FinishSession(r.Context(), cfg, s.now(), in.Force)
+		}
+		if err != nil {
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, sum)
+	}
+}
+
+// Netplay handlers: direct P2P room between the two pescoop apps.
+// No streaming, no third-party service.
+func (s *Server) netplayCreate(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Port int    `json:"port"`
+		STUN string `json:"stun"` // "", "off", or host:port list
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	port := in.Port
+	if port == 0 {
+		port = netplay.DefaultPort
+	}
+	name := "Player 1"
+	if cfg, ok := s.config(); ok && cfg.Player != "" {
+		name = cfg.Player
+	}
+	peer, err := netplay.CreateWithOptions(context.Background(), fmt.Sprintf(":%d", port), name, netplay.STUNOptions(in.STUN))
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	s.netMu.Lock()
+	if s.peer != nil {
+		s.peer.Close()
+	}
+	s.peer = peer
+	s.netMu.Unlock()
+	stats := peer.Stats()
+	writeJSON(w, 200, map[string]any{"message": stats.Message + " Code: " + stats.RoomCode, "netplay": stats})
+}
+
+func (s *Server) netplayJoin(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Code) == "" {
+		writeJSON(w, 400, map[string]string{"error": "Paste the room code your friend sent (it starts with PES-)."})
+		return
+	}
+	name := "Player 2"
+	if cfg, ok := s.config(); ok && cfg.Player != "" {
+		name = cfg.Player
+	}
+	peer, err := netplay.Join(context.Background(), in.Code, name)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	s.netMu.Lock()
+	if s.peer != nil {
+		s.peer.Close()
+	}
+	s.peer = peer
+	s.netMu.Unlock()
+	stats := peer.Stats()
+	writeJSON(w, 200, map[string]any{"message": stats.Message, "netplay": stats})
+}
+
+func (s *Server) netplayStop(w http.ResponseWriter, r *http.Request) {
+	s.netMu.Lock()
+	if s.peer != nil {
+		s.peer.Close()
+		s.peer = nil
+	}
+	s.netMu.Unlock()
+	writeJSON(w, 200, map[string]string{"message": "Disconnected. Your career save is untouched."})
+}

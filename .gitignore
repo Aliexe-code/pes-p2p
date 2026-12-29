@@ -1,0 +1,5 @@
+/pescoop
+/pescoop.exe
+/pescoop-linux
+*.lock.json
+backups/

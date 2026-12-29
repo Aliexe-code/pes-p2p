@@ -1,0 +1,49 @@
+# Changelog
+
+## Unreleased
+- Lowest-latency netplay: STUN binding client on the room socket
+  (public servers configurable via `--stun` / `PESCOOP_STUN_SERVERS`,
+  XOR-MAPPED-ADDRESS, timeout, local fallback with friendly fix),
+  room code carries the public endpoint; joiner hello retransmit +
+  creator hello reply (simultaneous hole punch, fixed a latent
+  hello-storm), 250ms ping/NAT keepalive; RTT EWMA + RFC 3550
+  jitter, jitter-aware delay frames, jitter in stats/GUI/CLI;
+  DSCP EF marking (Linux/Windows, best-effort); socket buffers
+  256K→64K (bufferbloat); adaptive redundancy 8→4 on fast clean
+  paths. `docs/low-latency.md`: wired, SQM/bufferbloat, UDP 27513
+  forward fallback, symmetric NAT relay future, distance floor.
+- PIVOT to direct P2P netplay (Ali grill-with-docs, yes to all):
+  no streaming/third party. Room code create/join over UDP,
+  timestamped controller frames with redundancy, jitter buffer,
+  delay lockstep, ping/RTT, recorder + checkpoint desync
+  detection, GUI connect screen, CLI `netplay create/join`.
+  Doctor now checks ViGEmBus/XInput/PES 2013. CONTEXT.md +
+  ADR-0001 + spec/tickets .scratch/netplay. Determinism and
+  virtual-pad injection are the next slices, honestly unproven.
+- Session automation: one-click Start session (lock check, backup
+  first, hash-guarded pull of the shared career, take turn,
+  checklist) and Finish session (backup, hash-guarded push,
+  baseline record, release turn, summary) in GUI + CLI
+  (`start`/`finish`). Bounded worker pools (4), context
+  cancellation through hashing/copying, goroutine-leak + race
+  tests, benchmarks for start/finish/manifest/copy.
+- Save-file intelligence (read-only): `inspect` (kind/size/age/
+  SHA-256/header/warnings), `diff-saves` byte ranges,
+  experimental `funds-scan` candidates, GUI career card with
+  last backup + sync freshness. Never writes to a save.
+- Streaming stack changed (Ali rejected Parsec): primary is now
+  Rubylight (Rust host) + Nightjar (Rust guest) over Tailscale;
+  Sunshine+Moonlight documented fallback. Doctor detection, GUI
+  checklist/guidance, and README updated with friendly fix steps.
+
+## 0.2.0 - 2026-12-30
+- GUI dashboard: double-click the exe, setup form, giant turn button,
+  backup, sync check, setup health, Parsec hint, session checklist.
+- CI/CD: GitHub Actions (Ubuntu+Windows tests, race, staticcheck,
+  govulncheck, coverage) and auto-release: bump VERSION on main and
+  GoReleaser publishes the Windows .exe zip + checksums.txt.
+- Parallel hashing/backup/doctor probes (bounded), friendly
+  problem+fix error messages everywhere.
+
+## 0.1.0 - 2026-12-30
+- CLI companion: turn lock, dated backups, sync check, doctor.
