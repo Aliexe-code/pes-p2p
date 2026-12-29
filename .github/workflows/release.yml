@@ -1,0 +1,46 @@
+name: Release
+# Bump VERSION on main -> auto-tag v<VERSION> -> GoReleaser publishes
+# pescoop.exe (zip) + checksums.txt. Ali runs nothing.
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: Gates
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          GOOS=windows go vet ./...
+          go test -race ./...
+      - name: Tag from VERSION if new
+        id: tag
+        run: |
+          V="v$(tr -d ' \n' < VERSION)"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if git rev-parse "$V" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$V" -m "pescoop $V"
+            git push origin "$V"
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: goreleaser/goreleaser-action@v6
+        if: steps.tag.outputs.exists == 'false'
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
