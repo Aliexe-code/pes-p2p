@@ -28,8 +28,12 @@ func TestConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != cfg {
-		t.Fatalf("got %+v want %+v", got, cfg)
+	if got.Player != cfg.Player || got.SaveDir != cfg.SaveDir || got.ID == "" {
+		t.Fatalf("got %+v want %+v with generated ID", got, cfg)
+	}
+	again, _ := LoadConfig(path)
+	if again.ID != got.ID {
+		t.Fatal("install ID not stable across loads")
 	}
 }
 

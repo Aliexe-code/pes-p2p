@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.2 - 2026-12-30
+- Adversarial review fixes (netplay/controller/session/web), TDD:
+  dashboard refuses DNS-rebound hosts and foreign origins, token
+  constant-time, mutations serialized, browser close cannot tear
+  a session; lock identity is a per-install ID (same display name
+  cannot bypass), atomic lock claim, release cannot delete a
+  newer lock; session acquires before pulling, copies hash-verify
+  before rename, deletions propagate with tombstones, backups
+  never overwrite same-second and verify before landing, symlinked
+  saves skipped, shared-folder files size-bounded; jitter buffer
+  no longer drops ready frames or accepts far-future sequences,
+  forged pongs cannot pollute RTT/lockstep delay, packet/name/
+  recording bounds, fuzz targets for packet + room code;
+  controller accepts friend sequence reset after reconnect and
+  retries neutral until the driver accepts it.
+- docs/two-pc-test.md: simple first test guide for both players.
+
 ## 0.2.1 - 2026-12-30
 - Controller injection (ticket netplay/02): internal/controller —
   XInput local pad reading at 60Hz (xinput1_4/1_3 via stdlib

@@ -77,22 +77,23 @@ type Engine struct {
 	remote <-chan netplay.Frame
 	opts   Options
 
-	mu             sync.Mutex
-	closed         bool
-	done           chan struct{}
-	seq            uint32
-	localConnected bool
-	localErr       string
-	submitErr      string
-	seenRemote     bool
-	lastRemoteSeq  uint32
-	lastRemoteAt   time.Time
-	lastSubmitted  PadState
-	submittedOnce  bool
-	stale          bool
-	framesSent     uint64
-	framesReceived uint64
-	sendErrors     uint64
+	mu               sync.Mutex
+	closed           bool
+	done             chan struct{}
+	seq              uint32
+	localConnected   bool
+	localErr         string
+	submitErr        string
+	seenRemote       bool
+	lastRemoteSeq    uint32
+	lastRemoteAt     time.Time
+	lastSubmitted    PadState
+	submittedOnce    bool
+	stale            bool
+	ticksSinceSubmit int
+	framesSent       uint64
+	framesReceived   uint64
+	sendErrors       uint64
 }
 
 func NewEngine(src Source, sink Sink, send SendFunc, remote <-chan netplay.Frame, opts Options) *Engine {
@@ -122,8 +123,9 @@ func (e *Engine) Step(now time.Time) {
 		now.Sub(e.lastRemoteAt) > e.opts.RemoteTimeout {
 		// Friend went silent with (maybe) a stick held: force
 		// neutral once, then stay quiet until frames resume.
-		e.stale = true
-		e.submit(Neutral)
+		if e.submit(Neutral) {
+			e.stale = true
+		} // else retry next tick: never leave a stuck stick
 	}
 }
 
@@ -165,7 +167,13 @@ func (e *Engine) drainRemote(now time.Time) {
 				goto drained
 			}
 			if e.seenRemote && f.Seq <= e.lastRemoteSeq {
-				continue // duplicate (redundancy) or out of order
+				// Friend reconnected (sequence restarted) after
+				// silence: accept the new session instead of
+				// ignoring them until seq catches up.
+				if now.Sub(e.lastRemoteAt) <= e.opts.RemoteTimeout {
+					continue // duplicate (redundancy) or out of order
+				}
+				e.seenRemote = false
 			}
 			e.seenRemote, e.lastRemoteSeq, e.lastRemoteAt = true, f.Seq, now
 			e.framesReceived++
@@ -182,25 +190,29 @@ drained:
 	if e.sink == nil {
 		return
 	}
-	if e.submittedOnce && newest == e.lastSubmitted {
+	e.ticksSinceSubmit++
+	if e.submittedOnce && newest == e.lastSubmitted && e.ticksSinceSubmit < 30 {
 		return // no change: don't spam the driver at 60Hz
 	}
-	e.submit(newest)
+	if e.submit(newest) {
+		e.ticksSinceSubmit = 0
+	}
 }
 
 // submit feeds the virtual pad and records the outcome for Status.
 // Errors are status, not fatal: a transient driver hiccup should
 // not kill the room, and the next changed frame retries.
-func (e *Engine) submit(p PadState) {
+func (e *Engine) submit(p PadState) bool {
 	if e.sink == nil {
-		return
+		return true
 	}
 	if err := e.sink.Submit(p); err != nil {
 		e.submitErr = err.Error()
-		return
+		return false
 	}
 	e.submitErr = ""
 	e.lastSubmitted, e.submittedOnce = p, true
+	return true
 }
 
 // Run ticks Step every Interval until ctx is cancelled or the

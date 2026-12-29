@@ -107,6 +107,13 @@ I build this with the Matt Pocock skills workflow:
 grill-with-docs, to-spec, to-tickets, TDD, code review. Decisions
 are in `CONTEXT.md` and `docs/adr/`, progress in `PROGRESS.md`.
 
+## The two-PC test
+
+Next step for us: [docs/two-pc-test.md](docs/two-pc-test.md) —
+controller test, connect with a room code, friendly match on the
+same team, desync check, career handover. Thirty minutes, and the
+answers decide what I build next.
+
 ## Rules we play by
 
 - Never both play the career at the same time.

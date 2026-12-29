@@ -32,13 +32,14 @@ func setup(t *testing.T) (*Server, coop.Config) {
 func get(t *testing.T, s *Server, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+	req := httptest.NewRequest("GET", "http://127.0.0.1"+path, nil)
+	s.Handler().ServeHTTP(rec, req)
 	return rec
 }
 
 func post(t *testing.T, s *Server, path, body string, token bool) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	req := httptest.NewRequest("POST", "http://127.0.0.1"+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if token {
 		req.Header.Set("X-Pescoop-Token", s.token)
@@ -96,7 +97,7 @@ func TestBackupAndSyncCheck(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "before-derby") {
 		t.Fatalf("backup: %d %s", rec.Code, rec.Body.String())
 	}
-	other := t.TempDir()
+	other := cfg.SyncDir
 	os.WriteFile(filepath.Join(other, "FL01.bin"), []byte("career"), 0o600)
 	os.WriteFile(filepath.Join(other, "EDIT.bin"), []byte("edit"), 0o600)
 	body, _ := json.Marshal(map[string]string{"against": other})
@@ -108,7 +109,6 @@ func TestBackupAndSyncCheck(t *testing.T) {
 	if rec := post(t, s, "/api/sync-check", string(body), true); !strings.Contains(rec.Body.String(), `"in_sync":false`) {
 		t.Fatalf("sync diff: %s", rec.Body.String())
 	}
-	_ = cfg
 }
 
 func TestFirstRunSetup(t *testing.T) {

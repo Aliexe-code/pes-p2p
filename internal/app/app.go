@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -172,7 +173,7 @@ func cmdLock(cfg coop.Config, args []string, out io.Writer, acquire bool) error 
 		return err
 	}
 	if acquire {
-		lk, err := coop.AcquireLock(cfg.SyncDir, cfg.Player, time.Now(), *force)
+		lk, err := coop.AcquireLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), time.Now(), *force)
 		if err != nil {
 			return err
 		}
@@ -180,7 +181,7 @@ func cmdLock(cfg coop.Config, args []string, out io.Writer, acquire bool) error 
 			lk.Owner, lk.AcquiredAt.Format(time.RFC3339))
 		return nil
 	}
-	if err := coop.ReleaseLock(cfg.SyncDir, cfg.Player, *force); err != nil {
+	if err := coop.ReleaseLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), *force); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "unlocked - your friend can take the turn now.")
@@ -483,13 +484,15 @@ func cmdNetplay(configPath string, args []string, out io.Writer) error {
 // Shutdown order: bridge first (virtual pad neutral + unplug),
 // then the peer.
 func netplaySession(peer *netplay.Peer, seconds int, noController bool, out io.Writer) error {
-	ctx, cancel := context.WithCancel(context.Background())
+	// Ctrl+C must run the neutral+unplug shutdown, not kill us.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
 	var engine *controller.Engine
 	if !noController {
 		engine = controller.StartBridge(ctx, peer)
 		fmt.Fprintln(out, engine.Status().Message)
 	}
-	err := netplayLoop(peer, engine, seconds, out)
+	err := netplayLoop(ctx, peer, engine, seconds, out)
 	cancel()
 	if engine != nil {
 		engine.Close()
@@ -498,7 +501,7 @@ func netplaySession(peer *netplay.Peer, seconds int, noController bool, out io.W
 	return err
 }
 
-func netplayLoop(peer *netplay.Peer, engine *controller.Engine, seconds int, out io.Writer) error {
+func netplayLoop(ctx context.Context, peer *netplay.Peer, engine *controller.Engine, seconds int, out io.Writer) error {
 	deadline := time.Time{}
 	if seconds > 0 {
 		deadline = time.Now().Add(time.Duration(seconds) * time.Second)
@@ -507,7 +510,13 @@ func netplayLoop(peer *netplay.Peer, engine *controller.Engine, seconds int, out
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	lastMsg, lastCtrlMsg := "", ""
-	for range tick.C {
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(out, "Stopping: virtual pad neutral and unplugged.")
+			return nil
+		case <-tick.C:
+		}
 		if engine == nil {
 			seq++
 			_ = peer.SendFrame(netplay.Frame{Seq: seq, At: time.Now()})
@@ -534,7 +543,6 @@ func netplayLoop(peer *netplay.Peer, engine *controller.Engine, seconds int, out
 			return nil
 		}
 	}
-	return nil // unreachable: ticker channel never closes
 }
 
 // cmdController is the pad check: status probes both halves, test

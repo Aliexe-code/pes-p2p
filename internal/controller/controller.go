@@ -49,7 +49,7 @@ const (
 // buttonMask is every real XInput button bit (including Guide,
 // which XInputGetState never reports but a virtual pad accepts).
 // Anything else in a frame is noise and is dropped.
-const buttonMask uint16 = 0xF7FF
+const buttonMask uint16 = 0xF3FF // Guide (0x0400) excluded: remote must not toggle Game Bar
 
 // Normalize drops unknown button bits, zeroes sticks inside their
 // deadzone, and zeroes triggers below the threshold. Values outside

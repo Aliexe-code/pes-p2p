@@ -5,6 +5,7 @@ package coop
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,7 +34,10 @@ const lockFile = "pescoop.lock.json"
 // Drive, ...); the lock and backups live there. It defaults to SaveDir
 // for single-folder setups.
 type Config struct {
-	Player  string `json:"player"`
+	Player string `json:"player"`
+	// ID is this install's unique lock identity. Display names can
+	// collide (both friends called "Ali"); the lock must not.
+	ID      string `json:"id,omitempty"`
 	SaveDir string `json:"save_dir"`
 	SyncDir string `json:"sync_dir"`
 }
@@ -48,6 +52,12 @@ func DefaultConfigPath() (string, error) {
 }
 
 func SaveConfig(path string, cfg Config) error {
+	if cfg.ID == "" {
+		b := make([]byte, 8)
+		if _, err := rand.Read(b); err == nil {
+			cfg.ID = hex.EncodeToString(b)
+		}
+	}
 	if cfg.SyncDir == "" {
 		cfg.SyncDir = cfg.SaveDir
 	}
@@ -58,11 +68,56 @@ func SaveConfig(path string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	return writeFileAtomic(path, append(data, '\n'))
+}
+
+// writeFileAtomic writes via a unique temp file in the same dir
+// (O_EXCL, never follows a planted symlink), fsyncs, then renames.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".pescoop-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return renameReplace(tmpName, path)
+}
+
+// readFileBounded reads at most limit bytes; shared-folder files
+// are friend/sync-controlled and must not OOM the app.
+func readFileBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file %s is larger than %d bytes. Fix: it is damaged or not a pescoop file; delete it and set up again", filepath.Base(path), limit)
+	}
+	return data, nil
 }
 
 func LoadConfig(path string) (Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, 1<<20)
 	if err != nil {
 		return Config{}, fmt.Errorf("not set up yet. Fix: open the dashboard (double-click pescoop) and fill the setup form, or run `pescoop init` (%w)", err)
 	}
@@ -73,12 +128,28 @@ func LoadConfig(path string) (Config, error) {
 	if cfg.SyncDir == "" {
 		cfg.SyncDir = cfg.SaveDir
 	}
+	if cfg.ID == "" {
+		// Legacy config: derive a stable per-PC identity so the
+		// lock still distinguishes two installs with the same name.
+		host, _ := os.Hostname()
+		sum := sha256.Sum256([]byte(host + "|" + cfg.Player + "|" + cfg.SaveDir))
+		cfg.ID = "legacy-" + hex.EncodeToString(sum[:8])
+	}
 	return cfg, nil
+}
+
+// LockID is the identity compared for lock ownership.
+func (c Config) LockID() string {
+	if c.ID != "" {
+		return c.ID
+	}
+	return c.Player
 }
 
 // Lock is the turn lock: who is playing the shared career right now.
 type Lock struct {
 	Owner      string    `json:"owner"`
+	OwnerID    string    `json:"owner_id,omitempty"`
 	Host       string    `json:"host"`
 	AcquiredAt time.Time `json:"acquired_at"`
 }
@@ -86,7 +157,7 @@ type Lock struct {
 func (l Lock) Stale(now time.Time) bool { return now.Sub(l.AcquiredAt) > StaleAfter }
 
 func ReadLock(syncDir string) (Lock, bool, error) {
-	data, err := os.ReadFile(filepath.Join(syncDir, lockFile))
+	data, err := readFileBounded(filepath.Join(syncDir, lockFile), 1<<20)
 	if os.IsNotExist(err) {
 		return Lock{}, false, nil
 	}
@@ -100,17 +171,38 @@ func ReadLock(syncDir string) (Lock, bool, error) {
 	return lk, true, nil
 }
 
-// AcquireLock takes the turn. It fails if the other player holds a
-// fresh lock, unless force is set. A stale lock is taken over.
+// lockIdentity is what ownership compares: unique install ID when
+// present, display name only for legacy locks/configs.
+func (l Lock) identity() string {
+	if l.OwnerID != "" {
+		return l.OwnerID
+	}
+	return l.Owner
+}
+
+func (l Lock) IsOwner(id string) bool { return l.identity() == id }
+
+// AcquireLock takes the turn (legacy identity = player name).
 func AcquireLock(syncDir, player string, now time.Time, force bool) (Lock, error) {
-	if cur, ok, err := ReadLock(syncDir); err != nil {
+	return AcquireLockAs(syncDir, player, player, now, force)
+}
+
+// AcquireLockAs takes the turn for install id. Fresh acquisition is
+// atomic: the lock file is created with O_CREATE|O_EXCL via link,
+// so two concurrent starters cannot both win. Takeover (stale or
+// agreed force) renames over, then verifies the file on disk is
+// really ours before reporting success.
+func AcquireLockAs(syncDir, player, id string, now time.Time, force bool) (Lock, error) {
+	cur, ok, err := ReadLock(syncDir)
+	if err != nil {
 		return Lock{}, err
-	} else if ok && cur.Owner != player && !cur.Stale(now) && !force {
+	}
+	if ok && !cur.IsOwner(id) && !cur.Stale(now) && !force {
 		return Lock{}, fmt.Errorf("%s is playing the career since %s. Fix: wait for them to finish their turn (auto-expires after %s), or ask them to release it; --force only if they agreed",
 			cur.Owner, cur.AcquiredAt.Format("15:04, 2 Jan"), StaleAfter)
 	}
 	host, _ := os.Hostname()
-	lk := Lock{Owner: player, Host: host, AcquiredAt: now.UTC()}
+	lk := Lock{Owner: player, OwnerID: id, Host: host, AcquiredAt: now.UTC()}
 	data, err := json.MarshalIndent(lk, "", "  ")
 	if err != nil {
 		return Lock{}, err
@@ -118,17 +210,54 @@ func AcquireLock(syncDir, player string, now time.Time, force bool) (Lock, error
 	if err := os.MkdirAll(syncDir, 0o700); err != nil {
 		return Lock{}, err
 	}
-	tmp := filepath.Join(syncDir, lockFile+".tmp")
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	lockPath := filepath.Join(syncDir, lockFile)
+	if !ok {
+		// Atomic claim: link fails if another starter won the race.
+		tmp, err := os.CreateTemp(syncDir, ".lock-*.tmp")
+		if err != nil {
+			return Lock{}, err
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		if _, err := tmp.Write(append(data, '\n')); err != nil {
+			tmp.Close()
+			return Lock{}, err
+		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return Lock{}, err
+		}
+		tmp.Close()
+		if err := os.Link(tmpName, lockPath); err != nil {
+			if os.IsExist(err) {
+				return Lock{}, fmt.Errorf("your friend just took the turn a moment ago. Fix: wait for them to finish, then Start session")
+			}
+			// Filesystem without hard links (some sync folders):
+			// fall through to rename+verify below.
+		} else {
+			return lk, nil
+		}
+	}
+	if err := writeFileAtomic(lockPath, append(data, '\n')); err != nil {
 		return Lock{}, err
 	}
-	if err := renameReplace(tmp, filepath.Join(syncDir, lockFile)); err != nil {
-		return Lock{}, err
+	got, held, err := ReadLock(syncDir)
+	if err != nil || !held || !got.IsOwner(id) || !got.AcquiredAt.Equal(lk.AcquiredAt) {
+		return Lock{}, fmt.Errorf("the turn was taken by your friend at the same moment. Fix: wait for them to finish, then Start session")
 	}
 	return lk, nil
 }
 
 func ReleaseLock(syncDir, player string, force bool) error {
+	return ReleaseLockAs(syncDir, player, player, force)
+}
+
+// ReleaseLockAs releases only our own lock. It renames the lock to
+// a unique trash name first and verifies ownership of what it
+// actually grabbed, so a lock force-taken in between is restored,
+// never deleted.
+func ReleaseLockAs(syncDir, player, id string, force bool) error {
+	lockPath := filepath.Join(syncDir, lockFile)
 	cur, ok, err := ReadLock(syncDir)
 	if err != nil {
 		return err
@@ -136,10 +265,39 @@ func ReleaseLock(syncDir, player string, force bool) error {
 	if !ok {
 		return nil
 	}
-	if cur.Owner != player && !force {
+	if !cur.IsOwner(id) && !force {
 		return fmt.Errorf("the turn belongs to %s, not you (%s). Fix: ask %s to finish their turn; --force only if they agreed", cur.Owner, player, cur.Owner)
 	}
-	return os.Remove(filepath.Join(syncDir, lockFile))
+	trash := filepath.Join(syncDir, fmt.Sprintf(".lock-trash-%d", time.Now().UnixNano()))
+	if err := os.Rename(lockPath, trash); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	grabbed, held, err := readLockFile(trash)
+	if err == nil && held && !grabbed.IsOwner(id) && !force {
+		// We grabbed a newer lock: put it back.
+		_ = os.Link(trash, lockPath)
+		os.Remove(trash)
+		return fmt.Errorf("the turn now belongs to %s, not you (%s). Fix: ask %s to finish their turn", grabbed.Owner, player, grabbed.Owner)
+	}
+	return os.Remove(trash)
+}
+
+func readLockFile(path string) (Lock, bool, error) {
+	data, err := readFileBounded(path, 1<<20)
+	if os.IsNotExist(err) {
+		return Lock{}, false, nil
+	}
+	if err != nil {
+		return Lock{}, false, err
+	}
+	var lk Lock
+	if err := json.Unmarshal(data, &lk); err != nil {
+		return Lock{}, false, err
+	}
+	return lk, true, nil
 }
 
 // SaveFiles lists the career files we manage: FL*.bin (Master League)
@@ -151,19 +309,34 @@ func SaveFiles(dir string) ([]string, error) {
 	}
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue // symlinks/devices/fifos are never career saves
 		}
 		name := e.Name()
-		if name == "EDIT.bin" || (strings.HasPrefix(name, "FL") && strings.HasSuffix(name, ".bin")) {
+		upper := strings.ToUpper(name)
+		if upper == "EDIT.BIN" || (strings.HasPrefix(upper, "FL") && strings.HasSuffix(upper, ".BIN")) {
 			names = append(names, name)
 		}
+	}
+	if len(names) > 64 {
+		return nil, fmt.Errorf("too many save files (%d) in %s. Fix: a real PES save folder has a handful; remove stray FL*.bin files", len(names), dir)
 	}
 	sort.Strings(names)
 	return names, nil
 }
 
 func HashFile(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file. Fix: remove the link/device from the save folder", filepath.Base(path))
+	}
+	if info.Size() > 512<<20 {
+		return "", fmt.Errorf("%s is implausibly large for a PES save. Fix: check the save folder in setup", filepath.Base(path))
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -248,9 +421,22 @@ func BackupContext(ctx context.Context, saveDir, backupRoot, label string, now t
 	if label != "" {
 		name += "-" + sanitize(label)
 	}
-	dest := filepath.Join(backupRoot, name)
-	if err := os.MkdirAll(dest, 0o700); err != nil {
+	if err := os.MkdirAll(backupRoot, 0o700); err != nil {
 		return "", Manifest{}, err
+	}
+	dest := filepath.Join(backupRoot, name)
+	for i := 2; ; i++ {
+		err := os.Mkdir(dest, 0o700)
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) {
+			return "", Manifest{}, err
+		}
+		if i > 99 {
+			return "", Manifest{}, fmt.Errorf("could not create a fresh backup folder. Fix: check the shared folder is writable")
+		}
+		dest = filepath.Join(backupRoot, fmt.Sprintf("%s-%d", name, i))
 	}
 	errs := make(chan error, len(manifest.Files))
 	sem := make(chan struct{}, 4)
@@ -266,7 +452,7 @@ func BackupContext(ctx context.Context, saveDir, backupRoot, label string, now t
 				errs <- ctx.Err()
 				return
 			}
-			if err := copyFileContext(ctx, filepath.Join(saveDir, file), filepath.Join(dest, file)); err != nil {
+			if err := copyVerified(ctx, filepath.Join(saveDir, file), dest, file, manifest.Files[file]); err != nil {
 				errs <- fmt.Errorf("could not copy %s into the backup. Fix: check disk space and that the shared folder is writable (%w)", file, err)
 			}
 		}(file)
@@ -280,7 +466,7 @@ func BackupContext(ctx context.Context, saveDir, backupRoot, label string, now t
 	if err != nil {
 		return "", Manifest{}, err
 	}
-	if err := os.WriteFile(filepath.Join(dest, "manifest.json"), append(data, '\n'), 0o600); err != nil {
+	if err := writeFileAtomic(filepath.Join(dest, "manifest.json"), append(data, '\n')); err != nil {
 		return "", Manifest{}, err
 	}
 	return dest, manifest, nil
@@ -321,7 +507,35 @@ func copyFileContext(ctx context.Context, src, dst string) error {
 		out.Close()
 		return err
 	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
 	return out.Close()
+}
+
+// copyVerified copies src into dstDir/name via a unique temp file,
+// hashes the temp, and renames only if it matches wantHash: a torn
+// or mutated source can never land as the real file.
+func copyVerified(ctx context.Context, src, dstDir, name, wantHash string) error {
+	tmp, err := os.CreateTemp(dstDir, ".pescoop-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpName)
+	if err := copyFileContext(ctx, src, tmpName); err != nil {
+		return err
+	}
+	got, err := HashFile(tmpName)
+	if err != nil {
+		return err
+	}
+	if wantHash != "" && got != wantHash {
+		return fmt.Errorf("%s changed while copying (hash mismatch). Fix: close PES, wait for syncing to finish, then try again", name)
+	}
+	return renameReplace(tmpName, filepath.Join(dstDir, name))
 }
 
 // Diff is one file that differs between two save folders.
@@ -402,7 +616,9 @@ func Doctor(cfg Config) []Check {
 	} else {
 		add("sync-dir", false, cfg.SyncDir+" (create it and share it with your friend, e.g. Syncthing)")
 	}
-	if lk, ok, err := ReadLock(cfg.SyncDir); err == nil && ok {
+	if lk, ok, err := ReadLock(cfg.SyncDir); err != nil {
+		add("turn-lock", false, "lock file damaged: "+err.Error())
+	} else if ok {
 		add("turn-lock", true, fmt.Sprintf("held by %s since %s", lk.Owner, lk.AcquiredAt.Format(time.RFC3339)))
 	} else {
 		add("turn-lock", true, "free")

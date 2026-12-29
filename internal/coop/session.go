@@ -24,7 +24,8 @@ type SessionState struct {
 	Player     string            `json:"player"`
 	StartedAt  time.Time         `json:"started_at"`
 	FinishedAt *time.Time        `json:"finished_at,omitempty"`
-	Baseline   map[string]string `json:"baseline"` // name -> sha256 at last sync
+	Baseline   map[string]string `json:"baseline"`          // name -> sha256 at last sync
+	Deleted    []string          `json:"deleted,omitempty"` // tombstones: deleted last session
 }
 
 // SessionSummary is the plain-language result of start/finish.
@@ -41,7 +42,7 @@ type SessionSummary struct {
 }
 
 func ReadSessionState(syncDir string) (SessionState, bool, error) {
-	data, err := os.ReadFile(filepath.Join(syncDir, sessionFile))
+	data, err := readFileBounded(filepath.Join(syncDir, sessionFile), 1<<20)
 	if os.IsNotExist(err) {
 		return SessionState{}, false, nil
 	}
@@ -63,17 +64,22 @@ func writeSessionState(syncDir string, st SessionState) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(syncDir, sessionFile+".tmp")
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	return renameReplace(tmp, filepath.Join(syncDir, sessionFile))
+	return writeFileAtomic(filepath.Join(syncDir, sessionFile), append(data, '\n'))
 }
 
 func sameDir(a, b string) bool {
 	aa, err1 := filepath.Abs(a)
 	bb, err2 := filepath.Abs(b)
-	return err1 == nil && err2 == nil && aa == bb
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if ea, err := filepath.EvalSymlinks(aa); err == nil {
+		aa = ea
+	}
+	if eb, err := filepath.EvalSymlinks(bb); err == nil {
+		bb = eb
+	}
+	return aa == bb
 }
 
 func manifestsEqual(a, b map[string]string) bool {
@@ -109,8 +115,10 @@ func manifestsParallel(ctx context.Context, cfg Config, now time.Time) (local, s
 }
 
 // copySaves copies named save files src->dst in parallel (bounded),
-// each via temp file + rename so a crash never leaves a torn save,
-// then verifies destination hashes match the source manifest.
+// each hash-verified in a temp file before rename, so a torn or
+// mutated source never lands. Save files in dst that are not in
+// want are removed afterwards: deletions propagate instead of
+// resurrecting. Returns copied names.
 func copySaves(ctx context.Context, src, dst string, want map[string]string) ([]string, error) {
 	names := make([]string, 0, len(want))
 	for n := range want {
@@ -134,13 +142,8 @@ func copySaves(ctx context.Context, src, dst string, want map[string]string) ([]
 				errs <- ctx.Err()
 				return
 			}
-			tmp := filepath.Join(dst, name+".pescoop-tmp")
-			if err := copyFileContext(ctx, filepath.Join(src, name), tmp); err != nil {
-				errs <- fmt.Errorf("could not copy %s. Fix: check disk space and that the folder is writable (%w)", name, err)
-				return
-			}
-			if err := renameReplace(tmp, filepath.Join(dst, name)); err != nil {
-				errs <- fmt.Errorf("could not finish copying %s. Fix: close PES 2013 if it is open, then try again (%w)", name, err)
+			if err := copyVerified(ctx, filepath.Join(src, name), dst, name, want[name]); err != nil {
+				errs <- fmt.Errorf("could not copy %s. Fix: check disk space, close PES 2013 if it is open, and wait for syncing (%w)", name, err)
 			}
 		}(name)
 	}
@@ -149,13 +152,16 @@ func copySaves(ctx context.Context, src, dst string, want map[string]string) ([]
 	if err := <-errs; err != nil {
 		return nil, err
 	}
-	got, err := ManifestForContext(ctx, dst, time.Now())
+	// Propagate deletions only after every copy verified.
+	existing, err := SaveFiles(dst)
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range names {
-		if got.Files[name] != want[name] {
-			return nil, fmt.Errorf("%s did not copy correctly (hash mismatch). Fix: do not play yet; check syncing/disk and try again", name)
+	for _, name := range existing {
+		if _, ok := want[name]; !ok {
+			if err := os.Remove(filepath.Join(dst, name)); err != nil {
+				return nil, fmt.Errorf("could not remove deleted save %s. Fix: close PES 2013, then try again (%w)", name, err)
+			}
 		}
 	}
 	return names, nil
@@ -183,7 +189,7 @@ func StartSession(ctx context.Context, cfg Config, now time.Time, force bool) (S
 	}
 	if lk, ok, err := ReadLock(cfg.SyncDir); err != nil {
 		return SessionSummary{}, err
-	} else if ok && lk.Owner != cfg.Player && !lk.Stale(now) && !force {
+	} else if ok && !lk.IsOwner(cfg.LockID()) && !lk.Stale(now) && !force {
 		return SessionSummary{}, fmt.Errorf("%s is playing the career since %s. Fix: wait for them to press Finish session (the turn auto-expires after %s), or ask them to finish; --force only if they agreed",
 			lk.Owner, lk.AcquiredAt.Format("15:04, 2 Jan"), StaleAfter)
 	}
@@ -203,7 +209,27 @@ func StartSession(ctx context.Context, cfg Config, now time.Time, force bool) (S
 		!manifestsEqual(local.Files, shared.Files) {
 		// Safe pull only if local is exactly the last synced baseline
 		// (nothing unsynced to lose). Anything else is a conflict.
-		if !hasState || !manifestsEqual(local.Files, state.Baseline) {
+		safe := hasState && manifestsEqual(local.Files, state.Baseline)
+		if hasState && !safe {
+			// Safe if local only differs by files the friend
+			// deleted last session (tombstones): pull removes them.
+			safe = true
+			for name, sum := range local.Files {
+				if state.Baseline[name] == sum {
+					continue
+				}
+				deleted := false
+				for _, d := range state.Deleted {
+					if d == name {
+						deleted = true
+					}
+				}
+				if !deleted {
+					safe = false
+				}
+			}
+		}
+		if !safe {
 			return SessionSummary{}, fmt.Errorf("your save and the shared career are different, and yours has progress that was never shared. Fix: if your friend's session is the real career, start again with --force (your save is backed up first); if yours is the real one, ask your friend not to play and finish from your PC first")
 		}
 	}
@@ -216,23 +242,29 @@ func StartSession(ctx context.Context, cfg Config, now time.Time, force bool) (S
 		}
 		sum.Backup = dest
 	}
+	// Acquire BEFORE pulling: the loser of a simultaneous start
+	// must not have already overwritten their local career.
+	if _, err := AcquireLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), now, force); err != nil {
+		return SessionSummary{}, err
+	}
+	releaseOnFail := func(err error) (SessionSummary, error) {
+		_ = ReleaseLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), false)
+		return SessionSummary{}, err
+	}
 	baseline := shared.Files
 	if !same && len(shared.Files) > 0 && !manifestsEqual(local.Files, shared.Files) {
 		pulled, err := copySaves(ctx, cfg.SyncDir, cfg.SaveDir, shared.Files)
 		if err != nil {
-			return SessionSummary{}, err
+			return releaseOnFail(err)
 		}
 		sum.Pulled = pulled
 	} else if len(shared.Files) == 0 {
 		baseline = local.Files // host's fresh career; pushed on finish
 	}
-	if _, err := AcquireLock(cfg.SyncDir, cfg.Player, now, force); err != nil {
-		return SessionSummary{}, err
-	}
 	if err := writeSessionState(cfg.SyncDir, SessionState{
 		Player: cfg.Player, StartedAt: now.UTC(), Baseline: baseline,
 	}); err != nil {
-		ReleaseLock(cfg.SyncDir, cfg.Player, true)
+		_ = ReleaseLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), false)
 		return SessionSummary{}, fmt.Errorf("could not record the session in the shared folder. Fix: check the shared folder is writable and syncing (%w)", err)
 	}
 	sum.Hashes = hashLines(baseline)
@@ -270,7 +302,7 @@ func FinishSession(ctx context.Context, cfg Config, now time.Time, force bool) (
 	if !ok {
 		return SessionSummary{}, fmt.Errorf("no session is running. Fix: press Start session before you play, then Finish session when you are done")
 	}
-	if lk.Owner != cfg.Player && !force {
+	if !lk.IsOwner(cfg.LockID()) && !force {
 		return SessionSummary{}, fmt.Errorf("%s holds the turn, not you (%s). Fix: ask %s to press Finish session on their PC; --force only if they agreed", lk.Owner, cfg.Player, lk.Owner)
 	}
 	local, shared, err := manifestsParallel(ctx, cfg, now)
@@ -304,12 +336,19 @@ func FinishSession(ctx context.Context, cfg Config, now time.Time, force bool) (
 		sum.Pushed = pushed
 	}
 	fin := now.UTC()
+	var deleted []string
+	for name := range state.Baseline {
+		if _, ok := local.Files[name]; !ok {
+			deleted = append(deleted, name)
+		}
+	}
+	sort.Strings(deleted)
 	if err := writeSessionState(cfg.SyncDir, SessionState{
-		Player: cfg.Player, StartedAt: lk.AcquiredAt, FinishedAt: &fin, Baseline: local.Files,
+		Player: cfg.Player, StartedAt: lk.AcquiredAt, FinishedAt: &fin, Baseline: local.Files, Deleted: deleted,
 	}); err != nil {
 		return SessionSummary{}, fmt.Errorf("career copied but the session record could not be saved. Fix: check the shared folder is writable, then Finish session again (%w)", err)
 	}
-	if err := ReleaseLock(cfg.SyncDir, cfg.Player, force); err != nil {
+	if err := ReleaseLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), force); err != nil {
 		return SessionSummary{}, err
 	}
 	sum.Hashes = hashLines(local.Files)

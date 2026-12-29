@@ -2,6 +2,16 @@
 
 ## 2026-12-30
 
+- Adversarial review round (3 parallel reviewers + TDD fixes):
+  web DNS-rebinding/origin/mutation-race, lock identity+atomicity,
+  session acquire-before-pull/verify-before-rename/deletion
+  tombstones, backup collisions, symlink/bounded reads, jitter
+  frame loss + far-future poison, forged pong RTT, controller
+  reconnect seq reset + neutral retry. Fuzz packet/room-code.
+  Release dry-run: goreleaser config validated, Windows zip +
+  sha256 built locally (goreleaser binary download timed out).
+  docs/two-pc-test.md added. VERSION 0.2.2.
+
 - Controller injection slice (ticket netplay/02, TDD):
   internal/controller — PadState mapping/deadzone/XUSB report,
   ViGEmBus IOCTL protocol payloads (exact-byte tests), 60Hz

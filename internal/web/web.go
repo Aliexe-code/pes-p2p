@@ -7,12 +7,14 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,6 +36,7 @@ type Server struct {
 	token        string
 	now          func() time.Time
 	netMu        sync.Mutex
+	mutateMu     sync.Mutex // serializes session/lock/backup/init
 	peer         *netplay.Peer
 	engine       *controller.Engine
 	engineCancel context.CancelFunc
@@ -41,7 +44,10 @@ type Server struct {
 
 func New(configPath string) *Server {
 	b := make([]byte, 16)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		// Never serve a known token: fail closed.
+		panic("pescoop: cannot generate dashboard token: " + err.Error())
+	}
 	return &Server{configPath: configPath, token: hex.EncodeToString(b), now: time.Now}
 }
 
@@ -99,12 +105,37 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/netplay/create", s.guard(s.netplayCreate))
 	mux.HandleFunc("POST /api/netplay/join", s.guard(s.netplayJoin))
 	mux.HandleFunc("POST /api/netplay/stop", s.guard(s.netplayStop))
-	return mux
+	return s.hostGuard(mux)
+}
+
+// hostGuard stops DNS rebinding: the dashboard token is in the
+// page, so only loopback Host names may ever read it. A rebound
+// evil hostname arrives with its own Host and is refused.
+func (s *Server) hostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Cache-Control", "no-store")
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			writeJSON(w, 403, map[string]string{"error": "pescoop dashboard is local only. Fix: open it via the address pescoop printed (127.0.0.1)"})
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // ListenAndServe binds loopback only and serves until error.
 // addr may be "127.0.0.1:0" for a free port; onReady gets the URL.
 func (s *Server) ListenAndServe(addr string, onReady func(url string)) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+		return fmt.Errorf("dashboard must bind loopback only, not %q. Fix: use 127.0.0.1", addr)
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -112,15 +143,28 @@ func (s *Server) ListenAndServe(addr string, onReady func(url string)) error {
 	if onReady != nil {
 		onReady("http://" + ln.Addr().String() + "/")
 	}
-	return http.Serve(ln, s.Handler())
+	srv := &http.Server{Handler: s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	return srv.Serve(ln)
 }
 
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Pescoop-Token") != s.token {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Pescoop-Token")), []byte(s.token)) != 1 {
 			writeJSON(w, 403, map[string]string{"error": "bad token - reload the dashboard"})
 			return
 		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			h := u.Hostname()
+			if err != nil || (h != "127.0.0.1" && h != "localhost" && h != "::1") {
+				writeJSON(w, 403, map[string]string{"error": "foreign origin refused. Fix: use the dashboard pescoop opened"})
+				return
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		s.mutateMu.Lock()
+		defer s.mutateMu.Unlock()
 		next(w, r)
 	}
 }
@@ -142,13 +186,17 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := Status{Configured: true, Version: version.Current(), Player: cfg.Player, SaveDir: cfg.SaveDir, SyncDir: cfg.SyncDir, Turn: "free"}
-	if lk, held, err := coop.ReadLock(cfg.SyncDir); err == nil && held {
+	lockErr := ""
+	if lk, held, err := coop.ReadLock(cfg.SyncDir); err != nil {
+		lockErr = err.Error()
+		st.Turn = "error"
+	} else if held {
 		st.LockOwner = lk.Owner
 		st.LockSince = lk.AcquiredAt.Format("15:04, 2 Jan")
 		switch {
 		case lk.Stale(s.now()):
 			st.Turn = "stale"
-		case lk.Owner == cfg.Player:
+		case lk.IsOwner(cfg.LockID()):
 			st.Turn = "mine"
 		default:
 			st.Turn = "theirs"
@@ -177,6 +225,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		st.Career = card
 	}
 	switch st.Turn {
+	case "error":
+		st.Session = "Turn lock problem: " + lockErr
 	case "mine":
 		st.Session = "Your session is running since " + st.LockSince + ". Save in-game, close PES, then Finish session."
 	case "theirs":
@@ -230,14 +280,14 @@ func (s *Server) lock(acquire bool) http.HandlerFunc {
 			return
 		}
 		if acquire {
-			if _, err := coop.AcquireLock(cfg.SyncDir, cfg.Player, s.now(), false); err != nil {
+			if _, err := coop.AcquireLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), s.now(), false); err != nil {
 				writeJSON(w, 409, map[string]string{"error": "Your friend is playing right now. Wait for them to finish, or ask them to release the turn."})
 				return
 			}
 			writeJSON(w, 200, map[string]string{"message": "The career is yours. Play, save in-game, wait for sync, then Finish my turn."})
 			return
 		}
-		if err := coop.ReleaseLock(cfg.SyncDir, cfg.Player, false); err != nil {
+		if err := coop.ReleaseLockAs(cfg.SyncDir, cfg.Player, cfg.LockID(), false); err != nil {
 			writeJSON(w, 409, map[string]string{"error": "Only the player who took the turn can finish it."})
 			return
 		}
@@ -276,10 +326,8 @@ func (s *Server) syncCheck(w http.ResponseWriter, r *http.Request) {
 		Against string `json:"against"`
 	}
 	json.NewDecoder(r.Body).Decode(&in)
-	if in.Against == "" {
-		in.Against = cfg.SyncDir
-	}
-	diffs, err := coop.CompareDirs(cfg.SaveDir, in.Against)
+	_ = in // caller-supplied paths are ignored: compare only the shared folder
+	diffs, err := coop.CompareDirs(cfg.SaveDir, cfg.SyncDir)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "Could not compare: " + err.Error()})
 		return
@@ -310,10 +358,14 @@ func (s *Server) session(start bool) http.HandlerFunc {
 		json.NewDecoder(r.Body).Decode(&in)
 		var sum coop.SessionSummary
 		var err error
+		// Detach from the request: closing the browser mid-copy
+		// must not tear a session half-way.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+		defer cancel()
 		if start {
-			sum, err = coop.StartSession(r.Context(), cfg, s.now(), in.Force)
+			sum, err = coop.StartSession(ctx, cfg, s.now(), in.Force)
 		} else {
-			sum, err = coop.FinishSession(r.Context(), cfg, s.now(), in.Force)
+			sum, err = coop.FinishSession(ctx, cfg, s.now(), in.Force)
 		}
 		if err != nil {
 			writeJSON(w, 409, map[string]string{"error": err.Error()})
@@ -376,13 +428,19 @@ func (s *Server) netplayJoin(w http.ResponseWriter, r *http.Request) {
 // first (it opens the local pad before creating the virtual one),
 // swap under lock, close the old room outside the lock.
 func (s *Server) installPeer(peer *netplay.Peer) *controller.Engine {
+	// Stop the old room FIRST: starting the new bridge while the
+	// old virtual pad exists lets the local-pad scan pick our own
+	// virtual pad (feedback loop) and shifts PES player indices.
+	s.netMu.Lock()
+	oldPeer, oldEngine, oldCancel := s.peer, s.engine, s.engineCancel
+	s.peer, s.engine, s.engineCancel = nil, nil, nil
+	s.netMu.Unlock()
+	stopRoom(oldPeer, oldEngine, oldCancel)
 	ctx, cancel := context.WithCancel(context.Background())
 	engine := controller.StartBridge(ctx, peer)
 	s.netMu.Lock()
-	oldPeer, oldEngine, oldCancel := s.peer, s.engine, s.engineCancel
 	s.peer, s.engine, s.engineCancel = peer, engine, cancel
 	s.netMu.Unlock()
-	stopRoom(oldPeer, oldEngine, oldCancel)
 	return engine
 }
 

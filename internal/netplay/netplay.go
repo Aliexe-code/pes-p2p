@@ -136,7 +136,15 @@ type Packet struct {
 	HasHash bool
 }
 
+const maxNameLen = 64
+
 func EncodePacket(p Packet) ([]byte, error) {
+	if p.Kind < KindHello || p.Kind > KindBye {
+		return nil, fmt.Errorf("unknown packet kind %d. Fix: update pescoop on both PCs", p.Kind)
+	}
+	if len(p.Name) > maxNameLen {
+		return nil, fmt.Errorf("player name too long (%d chars). Fix: use a name of at most %d characters", len(p.Name), maxNameLen)
+	}
 	if len(p.Frames) > maxFrames {
 		return nil, fmt.Errorf("too many frames in one packet (%d). Fix: send smaller batches, max %d", len(p.Frames), maxFrames)
 	}
@@ -173,7 +181,13 @@ func DecodePacket(b []byte) (Packet, error) {
 	}
 	p := Packet{Kind: b[5], Player: b[6], Token: binary.BigEndian.Uint32(b[8:12]),
 		Seq: binary.BigEndian.Uint32(b[12:16]), SentAt: time.Unix(0, int64(binary.BigEndian.Uint64(b[16:24])))}
+	if b[5] < KindHello || b[5] > KindBye {
+		return Packet{}, bad
+	}
 	count := int(b[7])
+	if count > maxFrames {
+		return Packet{}, bad
+	}
 	off := headerSize
 	if len(b) < off+count*frameSize {
 		return Packet{}, bad
@@ -196,6 +210,9 @@ func DecodePacket(b []byte) (Packet, error) {
 	rest := b[off:]
 	switch {
 	case p.Kind == KindHello:
+		if len(rest) > maxNameLen {
+			return Packet{}, bad
+		}
 		p.Name = string(rest)
 	case len(rest) == 32:
 		copy(p.Hash[:], rest)
@@ -308,13 +325,31 @@ func (j *JitterBuffer) Push(f Frame) {
 		j.duplicates++
 		return
 	}
+	if f.Seq-j.next > uint32(j.capacity) {
+		j.dropped++ // far-future seq would poison the buffer
+		return
+	}
 	if _, ok := j.pending[f.Seq]; ok {
 		j.duplicates++
 		return
 	}
 	if len(j.pending) >= j.capacity {
-		j.dropped++
-		return
+		// Gap too large to ever fill (loss burst): skip ahead to
+		// the oldest pending frame instead of stalling forever.
+		min := f.Seq
+		for seq := range j.pending {
+			if seq < min {
+				min = seq
+			}
+		}
+		if min > j.next {
+			j.dropped += int(min - j.next)
+			j.next = min
+		}
+		if len(j.pending) >= j.capacity {
+			j.dropped++
+			return
+		}
 	}
 	j.pending[f.Seq] = f
 }
@@ -339,11 +374,14 @@ func (j *JitterBuffer) PopReady() []Frame {
 // PopOrRepeat returns the next frame, or repeats the previous pad
 // state (marked with the missing sequence) so the game never waits.
 func (j *JitterBuffer) PopOrRepeat() (Frame, bool) {
-	if ready := j.PopReady(); len(ready) > 0 {
-		return ready[0], false
-	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if f, ok := j.pending[j.next]; ok {
+		delete(j.pending, j.next)
+		j.next++
+		j.last, j.hasLast = f, true
+		return f, false
+	}
 	if !j.hasLast {
 		return Frame{}, false
 	}
@@ -393,8 +431,13 @@ func DecodeRoomCode(code string) (Room, error) {
 	if err != nil || len(raw) != 10 {
 		return Room{}, bad
 	}
-	return Room{IP: net.IP(raw[:4]).String(), Port: int(binary.BigEndian.Uint16(raw[4:6])),
-		Token: binary.BigEndian.Uint32(raw[6:10])}, nil
+	room := Room{IP: net.IP(raw[:4]).String(), Port: int(binary.BigEndian.Uint16(raw[4:6])),
+		Token: binary.BigEndian.Uint32(raw[6:10])}
+	ip := net.ParseIP(room.IP)
+	if room.Port == 0 || room.Token == 0 || ip.IsUnspecified() || ip.IsMulticast() || room.IP == "255.255.255.255" {
+		return Room{}, bad
+	}
+	return room, nil
 }
 
 // LocalIPv4 picks the address a friend on the same LAN/VPN can reach.
@@ -459,6 +502,8 @@ type Peer struct {
 	remote         *net.UDPAddr
 	peerName       string
 	est            rttEstimator
+	pingSeq        uint32
+	pingSentAt     time.Time
 	lastSeen       time.Time
 	framesIn       uint64
 	framesOu       uint64
@@ -677,7 +722,28 @@ func (p *Peer) SendFrame(f Frame) error {
 }
 
 func (p *Peer) Ping(ctx context.Context) error {
-	return p.send(Packet{Kind: KindPing, Seq: uint32(time.Now().UnixNano())})
+	now := time.Now()
+	seq := uint32(now.UnixNano())
+	p.mu.Lock()
+	p.pingSeq, p.pingSentAt = seq, now
+	p.mu.Unlock()
+	return p.send(Packet{Kind: KindPing, Seq: seq, SentAt: now})
+}
+
+// handlePong only accepts the pong answering our latest ping, and
+// measures from our own clock: a forged/stale pong cannot pollute
+// the RTT estimator (and with it the lockstep delay).
+func (p *Peer) handlePong(pkt Packet) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pkt.Seq != p.pingSeq || p.pingSentAt.IsZero() {
+		return
+	}
+	sample := time.Since(p.pingSentAt)
+	p.pingSeq, p.pingSentAt = 0, time.Time{}
+	if sample > 0 && sample < 10*time.Second {
+		p.est.update(sample)
+	}
 }
 
 func (p *Peer) recvLoop(ctx context.Context) {
@@ -694,20 +760,35 @@ func (p *Peer) recvLoop(ctx context.Context) {
 				return
 			default:
 			}
-			// Socket migrated to a connected one; keep receiving.
-			p.connMu.Lock()
-			changed := p.conn != conn
-			p.connMu.Unlock()
-			if changed {
-				continue
+			// Transient read errors (Windows WSAECONNRESET from
+			// ICMP port-unreachable is the classic) must not kill
+			// the session: brief backoff, keep receiving. Only
+			// context cancel (Close) ends this loop.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
 			}
-			return
+			continue
 		}
 		pkt, err := DecodePacket(buf[:n])
 		if err != nil || pkt.Token != p.token {
 			continue // not our room; ignore silently
 		}
-		p.migrate(addr)
+		// Only a hello may claim/move the peer endpoint: one stray
+		// or spoofed packet of another kind must not hijack the
+		// room. Re-migration (NAT rebinding) is allowed on hello
+		// when the current peer has gone stale.
+		p.mu.Lock()
+		known := p.remote != nil && p.remote.String() == addr.String()
+		stale := p.lastSeen.IsZero() || time.Since(p.lastSeen) > 5*time.Second
+		p.mu.Unlock()
+		if !known {
+			if pkt.Kind != KindHello || (p.role == "creator" && !stale && p.dial != nil) {
+				continue
+			}
+			p.remigrate(addr)
+		}
 		p.mu.Lock()
 		p.remote = addr
 		p.lastSeen = time.Now()
@@ -730,11 +811,13 @@ func (p *Peer) recvLoop(ctx context.Context) {
 		case KindPing:
 			_ = p.send(Packet{Kind: KindPong, Seq: pkt.Seq, SentAt: pkt.SentAt})
 		case KindPong:
-			p.mu.Lock()
-			p.est.update(time.Since(pkt.SentAt))
-			p.mu.Unlock()
+			p.handlePong(pkt)
 		case KindInput:
+			other := uint8(3) - p.player // creator 1 <-> joiner 2
 			for _, f := range pkt.Frames {
+				if f.Player != other {
+					continue // spoofed/echoed player number
+				}
 				p.jitter.Push(f)
 			}
 			for _, f := range p.jitter.PopReady() {
@@ -794,10 +877,10 @@ func (p *Peer) pingLoop(ctx context.Context) {
 // migrate turns the creator's listening socket into a connected
 // socket to the friend, keeping the same local address so the
 // friend's connected socket accepts our packets. One room, one peer.
-func (p *Peer) migrate(addr *net.UDPAddr) {
+func (p *Peer) remigrate(addr *net.UDPAddr) {
 	p.connMu.Lock()
 	defer p.connMu.Unlock()
-	if p.dial != nil {
+	if p.dial != nil && p.dial.RemoteAddr() != nil && p.dial.RemoteAddr().String() == addr.String() {
 		return
 	}
 	local, ok := p.conn.LocalAddr().(*net.UDPAddr)
@@ -905,7 +988,7 @@ func (r *Recorder) WriteCheckpoint(c Checkpoint) error {
 }
 
 func ReadRecording(r io.Reader) ([]RecordEvent, error) {
-	dec := json.NewDecoder(r)
+	dec := json.NewDecoder(io.LimitReader(r, 64<<20))
 	var out []RecordEvent
 	for {
 		var e RecordEvent
@@ -917,6 +1000,9 @@ func ReadRecording(r io.Reader) ([]RecordEvent, error) {
 			return nil, fmt.Errorf("that recording is damaged (%v). Fix: record a fresh one; do not edit it by hand", err)
 		}
 		out = append(out, e)
+		if len(out) > 1_000_000 {
+			return nil, fmt.Errorf("that recording is too large. Fix: record a shorter match")
+		}
 	}
 }
 
