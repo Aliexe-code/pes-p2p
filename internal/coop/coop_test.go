@@ -175,7 +175,7 @@ func TestDoctorNetplayStack(t *testing.T) {
 			t.Fatalf("%s check needs friendly guidance", name)
 		}
 	}
-	for _, want := range []string{"ViGEmBus", "player 2", "Fix if missing"} {
+	for _, want := range []string{"ViGEmBus", "other player", "Fix if missing"} {
 		if got := byName["vigembus"].Detail; !strings.Contains(got, want) {
 			t.Fatalf("vigembus detail %q missing %q", got, want)
 		}

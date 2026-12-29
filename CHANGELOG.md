@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-30
+- Controller injection (ticket netplay/02): internal/controller —
+  XInput local pad reading at 60Hz (xinput1_4/1_3 via stdlib
+  syscall, deadzone/trigger normalization), virtual Xbox 360 pad
+  via direct ViGEmBus DeviceIoControl protocol (no ViGEmClient.dll
+  to bundle), friend frames fed to the virtual pad, neutral on
+  disconnect/500ms silence/close (no stuck stick), bounded 60Hz
+  engine goroutine with context cancel, each half degrades with a
+  friendly problem+fix status. GUI room + CLI netplay run the
+  bridge; `pescoop controller status|test` probes/mirrors pads.
+  Untested on real Windows/PES yet — that test is next.
+- CI fixes: staticcheck clean (S1000/U1000/SA4006), Windows
+  rename-replace via MoveFileEx (os.Rename cannot replace an
+  existing file on Windows; broke lock/session/save copies),
+  GoReleaser repo name corrected to pes-p2p, VERSION 0.2.1 so the
+  release workflow publishes instead of skipping on an existing
+  v0.2.0 tag.
 - Lowest-latency netplay: STUN binding client on the room socket
   (public servers configurable via `--stun` / `PESCOOP_STUN_SERVERS`,
   XOR-MAPPED-ADDRESS, timeout, local fallback with friendly fix),

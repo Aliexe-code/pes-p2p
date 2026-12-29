@@ -2,6 +2,22 @@
 
 ## 2026-12-30
 
+- Controller injection slice (ticket netplay/02, TDD):
+  internal/controller — PadState mapping/deadzone/XUSB report,
+  ViGEmBus IOCTL protocol payloads (exact-byte tests), 60Hz
+  engine (poll->send neutral-on-disconnect, bounded newest-wins
+  remote drain, >500ms silence neutral-once + resume, close
+  neutral+unplug, context cancel, degrade-per-half friendly
+  status), Windows XInput reading (xinput1_4/1_3/9_1_0, System32
+  absolute paths, scan before virtual pad exists) and virtual
+  Xbox 360 pad via direct DeviceIoControl (no ViGEmClient.dll),
+  GUI room + CLI netplay bridge, `controller status|test`
+  probe/mirror. Benchmarks mapping/engine. VERSION 0.2.1.
+  CI fixes: staticcheck clean, Windows rename-replace MoveFileEx
+  (os.Rename cannot replace on Windows), GoReleaser repo pes-p2p.
+  Honest limit: untested on real Windows/PES; installer bundling
+  ViGEmBus still open; determinism spike next (ticket 03).
+
 - Lowest-latency netplay slice (TDD): STUN same-socket discovery
   (configurable servers, XOR-MAPPED-ADDRESS codec, fake-server
   tests, public room code + local fallback message), hello

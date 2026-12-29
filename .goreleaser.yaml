@@ -17,6 +17,6 @@ checksum:
 release:
   github:
     owner: Aliexe-code
-    name: pes-coop
+    name: pes-p2p
 changelog:
   use: github

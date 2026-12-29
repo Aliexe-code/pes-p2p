@@ -28,6 +28,10 @@ grill-with-docs -> to-spec -> to-tickets -> implement (TDD) -> code-review.
 - **Netplay** (`internal/netplay`): UDP P2P packets, jitter buffer,
   lockstep delay, room codes, recorder/checkpoints. Bounded
   goroutines (recv + ping), context cancellation.
+- **Controller** (`internal/controller`): PadState mapping,
+  ViGEmBus wire protocol, 60Hz engine state machine (pure, tested
+  anywhere); Windows XInput reading + virtual-pad injection via
+  stdlib syscall only. Neutral-on-disconnect/silence/close always.
 - **Surface** (`internal/app`, `internal/web`, `cmd/pescoop`): CLI +
   embedded GUI dashboard. Presentation only; behavior lives in Core.
   GUI binds 127.0.0.1 only, POSTs need the per-run token.

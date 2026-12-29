@@ -1,10 +1,13 @@
 # Repo push checklist (waiting on Ali)
 
-State: local main, clean, tests green, NOT pushed. No GitHub
-repo exists yet, so CI/release have never run on GitHub.
+State: pushed to Aliexe-code/pes-p2p main via connector snapshot
+(workflows excluded from snapshots; Ali added ci.yml/release.yml
+once via web UI — never overwrite/delete them in a snapshot).
+CI/release run on GitHub; local make ci + windows vet/build +
+staticcheck are the pre-push gates.
 
 ## Ali does (once, ~2 minutes)
-1. Create GitHub repo `Aliexe-code/pes-coop` (private fine).
+1. Create GitHub repo `Aliexe-code/pes-p2p` (private fine). [done]
 2. Tell Muse it exists.
 3. If the push is blocked on `.github/workflows/` (app lacks
    workflow permission): add `ci.yml` + `release.yml` once via

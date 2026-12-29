@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"pescoop/internal/controller"
 	"pescoop/internal/coop"
 	"pescoop/internal/netplay"
 	"pescoop/internal/version"
@@ -29,11 +30,13 @@ import (
 var indexHTML string
 
 type Server struct {
-	configPath string
-	token      string
-	now        func() time.Time
-	netMu      sync.Mutex
-	peer       *netplay.Peer
+	configPath   string
+	token        string
+	now          func() time.Time
+	netMu        sync.Mutex
+	peer         *netplay.Peer
+	engine       *controller.Engine
+	engineCancel context.CancelFunc
 }
 
 func New(configPath string) *Server {
@@ -44,19 +47,20 @@ func New(configPath string) *Server {
 
 // Status is the dashboard state in plain language.
 type Status struct {
-	Configured bool           `json:"configured"`
-	Version    string         `json:"version"`
-	Player     string         `json:"player,omitempty"`
-	SaveDir    string         `json:"save_dir,omitempty"`
-	SyncDir    string         `json:"sync_dir,omitempty"`
-	Turn       string         `json:"turn,omitempty"`    // free | mine | theirs | stale
-	Session    string         `json:"session,omitempty"` // plain-language session state
-	LockOwner  string         `json:"lock_owner,omitempty"`
-	LockSince  string         `json:"lock_since,omitempty"`
-	Files      []FileInfo     `json:"files,omitempty"`
-	Career     *CareerCard    `json:"career,omitempty"`
-	Doctor     []coop.Check   `json:"doctor,omitempty"`
-	Netplay    *netplay.Stats `json:"netplay,omitempty"`
+	Configured bool               `json:"configured"`
+	Version    string             `json:"version"`
+	Player     string             `json:"player,omitempty"`
+	SaveDir    string             `json:"save_dir,omitempty"`
+	SyncDir    string             `json:"sync_dir,omitempty"`
+	Turn       string             `json:"turn,omitempty"`    // free | mine | theirs | stale
+	Session    string             `json:"session,omitempty"` // plain-language session state
+	LockOwner  string             `json:"lock_owner,omitempty"`
+	LockSince  string             `json:"lock_since,omitempty"`
+	Files      []FileInfo         `json:"files,omitempty"`
+	Career     *CareerCard        `json:"career,omitempty"`
+	Doctor     []coop.Check       `json:"doctor,omitempty"`
+	Netplay    *netplay.Stats     `json:"netplay,omitempty"`
+	Controller *controller.Status `json:"controller,omitempty"`
 }
 
 // CareerCard is the save-intelligence card in plain language.
@@ -187,6 +191,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if s.peer != nil {
 		stats := s.peer.Stats()
 		st.Netplay = &stats
+	}
+	if s.engine != nil {
+		cs := s.engine.Status()
+		st.Controller = &cs
 	}
 	s.netMu.Unlock()
 	writeJSON(w, 200, st)
@@ -336,14 +344,9 @@ func (s *Server) netplayCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	s.netMu.Lock()
-	if s.peer != nil {
-		s.peer.Close()
-	}
-	s.peer = peer
-	s.netMu.Unlock()
+	engine := s.installPeer(peer)
 	stats := peer.Stats()
-	writeJSON(w, 200, map[string]any{"message": stats.Message + " Code: " + stats.RoomCode, "netplay": stats})
+	writeJSON(w, 200, map[string]any{"message": stats.Message + " Code: " + stats.RoomCode + " " + engine.Status().Message, "netplay": stats})
 }
 
 func (s *Server) netplayJoin(w http.ResponseWriter, r *http.Request) {
@@ -363,22 +366,45 @@ func (s *Server) netplayJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	s.netMu.Lock()
-	if s.peer != nil {
-		s.peer.Close()
-	}
-	s.peer = peer
-	s.netMu.Unlock()
+	engine := s.installPeer(peer)
 	stats := peer.Stats()
-	writeJSON(w, 200, map[string]any{"message": stats.Message, "netplay": stats})
+	writeJSON(w, 200, map[string]any{"message": stats.Message + " " + engine.Status().Message, "netplay": stats})
+}
+
+// installPeer starts the controller bridge for a fresh peer and
+// swaps it in, closing whatever room was running before. Bridge
+// first (it opens the local pad before creating the virtual one),
+// swap under lock, close the old room outside the lock.
+func (s *Server) installPeer(peer *netplay.Peer) *controller.Engine {
+	ctx, cancel := context.WithCancel(context.Background())
+	engine := controller.StartBridge(ctx, peer)
+	s.netMu.Lock()
+	oldPeer, oldEngine, oldCancel := s.peer, s.engine, s.engineCancel
+	s.peer, s.engine, s.engineCancel = peer, engine, cancel
+	s.netMu.Unlock()
+	stopRoom(oldPeer, oldEngine, oldCancel)
+	return engine
+}
+
+// stopRoom shuts a room down in safe order: bridge first (virtual
+// pad neutral + unplug), then the peer.
+func stopRoom(peer *netplay.Peer, engine *controller.Engine, cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
+	}
+	if engine != nil {
+		engine.Close()
+	}
+	if peer != nil {
+		peer.Close()
+	}
 }
 
 func (s *Server) netplayStop(w http.ResponseWriter, r *http.Request) {
 	s.netMu.Lock()
-	if s.peer != nil {
-		s.peer.Close()
-		s.peer = nil
-	}
+	peer, engine, cancel := s.peer, s.engine, s.engineCancel
+	s.peer, s.engine, s.engineCancel = nil, nil, nil
 	s.netMu.Unlock()
-	writeJSON(w, 200, map[string]string{"message": "Disconnected. Your career save is untouched."})
+	stopRoom(peer, engine, cancel)
+	writeJSON(w, 200, map[string]string{"message": "Disconnected. Virtual pad removed, your career save is untouched."})
 }

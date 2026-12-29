@@ -59,14 +59,19 @@ async function netJoin(){const code=document.getElementById('roomcode').value.tr
  try{const d=await api('/api/netplay/join',{code});show(d.message);render()}
  catch(e){show(e.message,true)}}
 async function netStop(){await act('/api/netplay/stop')}
-function netCard(st){const n=st.netplay;
+function netCard(st){const n=st.netplay,c=st.controller;
  if(n)return`<h2>🌐 Match together — direct connection</h2>
   <p class="${n.connected?'ok':'miss'}">${n.connected?'🟢':'🟡'} ${esc(n.message)}</p>
   ${n.room_code?`<p>Room code: <b class="mono" style="font-size:20px">${esc(n.room_code)}</b></p>`:''}
   <p class="mono">Ping ${Math.round(n.ping_ms)} ms · jitter ${Math.round(n.jitter_ms||0)} ms ·
   lockstep delay ${n.delay_frames} frames · redundancy ${n.redundancy||8} ·
   inputs in ${n.frames_in} / out ${n.frames_out} · buffer ${n.jitter_depth}</p>
-  <p>Both load the same Master League in PES 2013, same team: creator is player 1, joiner is player 2.</p>
+  ${c?`<p class="${c.local_connected&&c.virtual_ready?'ok':'miss'}">🎮 ${esc(c.message)}</p>
+  <p class="mono">Your pad ${c.local_connected?'connected (slot '+c.local_index+')':'not connected'} ·
+  virtual pad ${c.virtual_ready?'ready':'unavailable'}${c.stale?' · friend silent, pad neutral':''} ·
+  controller frames sent ${c.frames_sent} / received ${c.frames_received}</p>`:''}
+  <p>Both load the same Master League in PES 2013, same team: creator is player 1, joiner is player 2.
+  Plug your pad in before creating/joining the room.</p>
   <button class="btn" onclick="netStop()">Disconnect</button>`;
  return`<h2>🌐 Match together — direct connection</h2>
   <p>No streaming, no third-party app: pescoop connects your two games directly.

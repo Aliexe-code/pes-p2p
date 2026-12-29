@@ -89,3 +89,23 @@ func TestCLISessionStartFinish(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestControllerStatusReportsBothHalves(t *testing.T) {
+	var out bytes.Buffer
+	err := Run([]string{"controller", "status"}, &out)
+	s := out.String()
+	if !strings.Contains(s, "local pad") || !strings.Contains(s, "virtual pad") {
+		t.Fatalf("controller status should report both halves: %s", s)
+	}
+	// CI runners have no pad/ViGEmBus: friendly problem+fix, and a
+	// non-nil error so scripts can tell it is not ready. On a real
+	// gaming PC both halves pass and err is nil.
+	if err != nil && !strings.Contains(s+err.Error(), "Fix:") {
+		t.Fatalf("controller status error should carry a fix: out=%s err=%v", s, err)
+	}
+	var help bytes.Buffer
+	if err := Run([]string{"help"}, &help); err != nil ||
+		!strings.Contains(help.String(), "controller test") {
+		t.Fatalf("help should list controller commands: %v %s", err, help.String())
+	}
+}

@@ -122,7 +122,7 @@ func AcquireLock(syncDir, player string, now time.Time, force bool) (Lock, error
 	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
 		return Lock{}, err
 	}
-	if err := os.Rename(tmp, filepath.Join(syncDir, lockFile)); err != nil {
+	if err := renameReplace(tmp, filepath.Join(syncDir, lockFile)); err != nil {
 		return Lock{}, err
 	}
 	return lk, nil
@@ -295,8 +295,6 @@ func sanitize(s string) string {
 	}, s)
 }
 
-func copyFile(src, dst string) error { return copyFileContext(context.Background(), src, dst) }
-
 type ctxReader struct {
 	ctx context.Context
 	r   io.Reader
@@ -419,7 +417,7 @@ func Doctor(cfg Config) []Check {
 		paths        []string
 	}
 	probes := []probe{
-		{"vigembus", "ViGEmBus virtual controller driver: lets pescoop feed your friend's inputs to PES 2013 as player 2. Fix if missing: reinstall pescoop (driver is bundled in the installer) or install ViGEmBus 1.22.0, then restart pescoop",
+		{"vigembus", "ViGEmBus virtual controller driver: lets pescoop feed your friend's inputs to PES 2013 as the other player (virtual Xbox 360 pad). Fix if missing: reinstall pescoop (driver is bundled in the installer) or install ViGEmBus 1.22.0, then restart pescoop",
 			nil, []string{`C:\Windows\System32\drivers\ViGEmBus.sys`}},
 		{"xinput", "XInput (built into Windows): PES 2013 reads the virtual pad through it. Fix if missing: update Windows; do not delete xinput DLLs from System32",
 			nil, []string{`C:\Windows\System32\xinput1_3.dll`, `C:\Windows\System32\xinput1_4.dll`}},

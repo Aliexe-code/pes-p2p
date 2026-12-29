@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"pescoop/internal/controller"
 	"pescoop/internal/coop"
 	"pescoop/internal/netplay"
 	"pescoop/internal/version"
@@ -34,8 +35,12 @@ Commands:
   backup  [--label NAME]   dated copy of FL*.bin/EDIT.bin with manifest
   sync-check --against DIR compare save hashes with another folder
   doctor                   check save dir, ViGEmBus, XInput, PES 2013
-  netplay create [--port N] [--stun off|host:port,...]  create a direct P2P room, print code
-  netplay join CODE [--seconds N]          join your friend's room
+  netplay create [--port N] [--stun off|host:port,...] [--no-controller]
+                                           create a direct P2P room, print code
+  netplay join CODE [--seconds N] [--no-controller]
+                                           join your friend's room
+  controller status [--pad-index N]        check local pad + virtual pad (ViGEmBus)
+  controller test [--seconds N]            mirror your pad onto the virtual pad
   inspect                  career files: size, age, hash, header (read-only)
   diff-saves A B           byte ranges that changed between two saves
   funds-scan FILE [MIN MAX] EXPERIMENTAL candidate money values (read-only)
@@ -69,6 +74,8 @@ func Run(args []string, out io.Writer) error {
 		return cmdInit(configPath, cmdArgs, out)
 	case "netplay":
 		return cmdNetplay(configPath, cmdArgs, out)
+	case "controller":
+		return cmdController(cmdArgs, out)
 	case "diff-saves":
 		return cmdDiffSaves(cmdArgs, out)
 	case "funds-scan":
@@ -415,9 +422,12 @@ func cmdSession(cfg coop.Config, args []string, out io.Writer, start bool) error
 }
 
 // cmdNetplay is the CLI form of the GUI connect screen: create a
-// room and print the code, or join with a code. Sends neutral
-// heartbeat frames so ping/connection can be verified before PES
-// input injection lands.
+// room and print the code, or join with a code. By default the
+// controller bridge runs too: your XInput pad is sent at 60Hz and
+// your friend's frames feed the virtual Xbox 360 pad. Either half
+// missing degrades to a plain-language status, not a failure.
+// --no-controller sends neutral heartbeats instead (connection
+// test only).
 func cmdNetplay(configPath string, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("netplay needs create or join. Fix: pescoop netplay create, or pescoop netplay join PES-CODE")
@@ -427,8 +437,6 @@ func cmdNetplay(configPath string, args []string, out io.Writer) error {
 		name = cfg.Player
 	}
 	ctx := context.Background()
-	var peer *netplay.Peer
-	var err error
 	rest := args[1:]
 	switch args[0] {
 	case "create":
@@ -438,16 +446,16 @@ func cmdNetplay(configPath string, args []string, out io.Writer) error {
 		bind := fs.String("bind", "", "bind address IP (default all; use 127.0.0.1 for local test)")
 		seconds := fs.Int("seconds", 0, "stop after N seconds (0 = until Ctrl+C)")
 		stun := fs.String("stun", "", "STUN servers for public-address discovery: off, or comma-separated host:port list (default public servers; env PESCOOP_STUN_SERVERS)")
+		noController := fs.Bool("no-controller", false, "connection test only: no pad reading or virtual pad")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		peer, err = netplay.CreateWithOptions(ctx, fmt.Sprintf("%s:%d", *bind, *port), name, netplay.STUNOptions(*stun))
+		peer, err := netplay.CreateWithOptions(ctx, fmt.Sprintf("%s:%d", *bind, *port), name, netplay.STUNOptions(*stun))
 		if err != nil {
 			return err
 		}
-		defer peer.Close()
 		fmt.Fprintf(out, "Room created. Send your friend this code:\n%s\n", peer.RoomCode())
-		return netplayLoop(peer, *seconds, out)
+		return netplaySession(peer, *seconds, *noController, out)
 	case "join":
 		if len(rest) == 0 {
 			return fmt.Errorf("join needs the room code. Fix: pescoop netplay join PES-CODE")
@@ -456,21 +464,41 @@ func cmdNetplay(configPath string, args []string, out io.Writer) error {
 		fs := flag.NewFlagSet("netplay join", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		seconds := fs.Int("seconds", 0, "stop after N seconds (0 = until Ctrl+C)")
+		noController := fs.Bool("no-controller", false, "connection test only: no pad reading or virtual pad")
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
 		}
-		peer, err = netplay.Join(ctx, code, name)
+		peer, err := netplay.Join(ctx, code, name)
 		if err != nil {
 			return err
 		}
-		defer peer.Close()
 		fmt.Fprintln(out, "Joining room…")
-		return netplayLoop(peer, *seconds, out)
+		return netplaySession(peer, *seconds, *noController, out)
 	}
 	return fmt.Errorf("unknown netplay command %q. Fix: pescoop netplay create, or pescoop netplay join PES-CODE", args[0])
 }
 
-func netplayLoop(peer *netplay.Peer, seconds int, out io.Writer) error {
+// netplaySession runs the controller bridge (unless opted out)
+// beside the peer until the deadline, printing status changes.
+// Shutdown order: bridge first (virtual pad neutral + unplug),
+// then the peer.
+func netplaySession(peer *netplay.Peer, seconds int, noController bool, out io.Writer) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	var engine *controller.Engine
+	if !noController {
+		engine = controller.StartBridge(ctx, peer)
+		fmt.Fprintln(out, engine.Status().Message)
+	}
+	err := netplayLoop(peer, engine, seconds, out)
+	cancel()
+	if engine != nil {
+		engine.Close()
+	}
+	peer.Close()
+	return err
+}
+
+func netplayLoop(peer *netplay.Peer, engine *controller.Engine, seconds int, out io.Writer) error {
 	deadline := time.Time{}
 	if seconds > 0 {
 		deadline = time.Now().Add(time.Duration(seconds) * time.Second)
@@ -478,22 +506,130 @@ func netplayLoop(peer *netplay.Peer, seconds int, out io.Writer) error {
 	var seq uint32
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	lastMsg := ""
-	for {
-		select {
-		case <-tick.C:
+	lastMsg, lastCtrlMsg := "", ""
+	for range tick.C {
+		if engine == nil {
 			seq++
 			_ = peer.SendFrame(netplay.Frame{Seq: seq, At: time.Now()})
-			st := peer.Stats()
-			if st.Message != lastMsg {
-				fmt.Fprintln(out, st.Message)
-				lastMsg = st.Message
-			}
-			if !deadline.IsZero() && time.Now().After(deadline) {
-				fmt.Fprintf(out, "Done. ping %.1f ms, jitter %.1f ms, delay %d frames, redundancy %d, inputs in %d out %d.\n",
-					st.PingMS, st.JitterMS, st.DelayFrames, st.Redundancy, st.FramesIn, st.FramesOut)
-				return nil
+		}
+		st := peer.Stats()
+		if st.Message != lastMsg {
+			fmt.Fprintln(out, st.Message)
+			lastMsg = st.Message
+		}
+		if engine != nil {
+			if msg := engine.Status().Message; msg != lastCtrlMsg {
+				fmt.Fprintln(out, msg)
+				lastCtrlMsg = msg
 			}
 		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			fmt.Fprintf(out, "Done. ping %.1f ms, jitter %.1f ms, delay %d frames, redundancy %d, inputs in %d out %d.\n",
+				st.PingMS, st.JitterMS, st.DelayFrames, st.Redundancy, st.FramesIn, st.FramesOut)
+			if engine != nil {
+				cs := engine.Status()
+				fmt.Fprintf(out, "Controller: local pad connected=%v (slot %d), virtual pad ready=%v, frames sent %d received %d. %s\n",
+					cs.LocalConnected, cs.LocalIndex, cs.VirtualReady, cs.FramesSent, cs.FramesReceived, cs.Message)
+			}
+			return nil
+		}
 	}
+	return nil // unreachable: ticker channel never closes
+}
+
+// cmdController is the pad check: status probes both halves, test
+// mirrors your real pad onto the virtual pad so injection can be
+// verified in joy.cpl / PES controller settings without a friend.
+func cmdController(args []string, out io.Writer) error {
+	sub := "status"
+	if len(args) > 0 {
+		sub, args = args[0], args[1:]
+	}
+	fs := flag.NewFlagSet("controller", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	padIndex := fs.Int("pad-index", -1, "XInput slot 0-3 (default: first connected pad)")
+	seconds := fs.Int("seconds", 15, "test duration in seconds")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	switch sub {
+	case "status":
+		return controllerStatus(*padIndex, out)
+	case "test":
+		return controllerTest(*padIndex, *seconds, out)
+	}
+	return fmt.Errorf("unknown controller command %q. Fix: pescoop controller status, or pescoop controller test", sub)
+}
+
+func controllerStatus(padIndex int, out io.Writer) error {
+	var firstErr error
+	// Local first, before the virtual pad exists, so the scan
+	// cannot mistake our own virtual pad for the real one.
+	src, err := controller.OpenLocal(padIndex)
+	if err != nil {
+		fmt.Fprintf(out, "[MISS] local pad    %s\n", err)
+		firstErr = err
+	} else {
+		_, connected, _ := src.Poll()
+		fmt.Fprintf(out, "[ok  ] local pad    XInput slot %d, connected=%v\n", src.Index(), connected)
+		src.Close()
+	}
+	sink, err := controller.OpenVirtual()
+	if err != nil {
+		fmt.Fprintf(out, "[MISS] virtual pad  %s\n", err)
+		if firstErr == nil {
+			firstErr = err
+		}
+	} else {
+		fmt.Fprintln(out, "[ok  ] virtual pad  Xbox 360 pad created via ViGEmBus and removed again (neutral). PES should see it during a room; check joy.cpl with `pescoop controller test`.")
+		sink.Close()
+	}
+	return firstErr
+}
+
+func controllerTest(padIndex, seconds int, out io.Writer) error {
+	if seconds <= 0 {
+		seconds = 15
+	}
+	src, err := controller.OpenLocal(padIndex)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	sink, err := controller.OpenVirtual()
+	if err != nil {
+		return err
+	}
+	defer sink.Close() // neutral + unplug, never a stuck stick
+	fmt.Fprintf(out, "Mirroring your pad (XInput slot %d) onto the virtual Xbox 360 pad for %ds.\n", src.Index(), seconds)
+	fmt.Fprintln(out, "Open joy.cpl (or PES 2013 controller settings): the virtual pad should move exactly with your real pad. Ctrl+C stops early.")
+	deadline := time.Now().Add(time.Duration(seconds) * time.Second)
+	tick := time.NewTicker(controller.FrameInterval)
+	defer tick.Stop()
+	wasConnected := true
+	for now := range tick.C {
+		pad, connected, err := src.Poll()
+		if err != nil {
+			return err
+		}
+		if connected != wasConnected {
+			if connected {
+				fmt.Fprintln(out, "Pad reconnected.")
+			} else {
+				fmt.Fprintln(out, "Pad disconnected: virtual pad set to neutral. Fix: plug it back in.")
+			}
+			wasConnected = connected
+		}
+		if !connected {
+			pad = controller.Neutral
+		}
+		if err := sink.Submit(pad); err != nil {
+			return err
+		}
+		if now.After(deadline) {
+			fmt.Fprintln(out, "Done. Virtual pad removed (neutral). If it mirrored your pad, injection works on this PC.")
+			return nil
+		}
+	}
+	return nil
 }

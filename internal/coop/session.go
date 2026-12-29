@@ -67,7 +67,7 @@ func writeSessionState(syncDir string, st SessionState) error {
 	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(syncDir, sessionFile))
+	return renameReplace(tmp, filepath.Join(syncDir, sessionFile))
 }
 
 func sameDir(a, b string) bool {
@@ -139,7 +139,7 @@ func copySaves(ctx context.Context, src, dst string, want map[string]string) ([]
 				errs <- fmt.Errorf("could not copy %s. Fix: check disk space and that the folder is writable (%w)", name, err)
 				return
 			}
-			if err := os.Rename(tmp, filepath.Join(dst, name)); err != nil {
+			if err := renameReplace(tmp, filepath.Join(dst, name)); err != nil {
 				errs <- fmt.Errorf("could not finish copying %s. Fix: close PES 2013 if it is open, then try again (%w)", name, err)
 			}
 		}(name)

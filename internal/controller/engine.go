@@ -1,0 +1,288 @@
+package controller
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"pescoop/internal/netplay"
+)
+
+// Source is the local pad. Poll returns the normalized state and
+// whether the pad is currently connected; a disconnected pad is
+// not an error (the engine sends neutral instead). Implementations
+// must be safe to Poll at 60Hz and cheap when disconnected.
+type Source interface {
+	Poll() (pad PadState, connected bool, err error)
+	Index() int // XInput slot, -1 when unknown
+	Close() error
+}
+
+// Sink is the virtual pad the friend's inputs are fed to.
+type Sink interface {
+	Submit(PadState) error
+	Close() error
+}
+
+// SendFunc ships one local frame to the friend (netplay.Peer.SendFrame).
+type SendFunc func(netplay.Frame) error
+
+// maxDrainPerStep bounds remote-frame work per tick so a burst
+// (or a misbehaving peer) can never stall the 60Hz loop; the
+// newest frame in the drain wins, older ones are dropped.
+const maxDrainPerStep = 64
+
+// DefaultRemoteTimeout is how long the friend may go silent before
+// their virtual pad is forced neutral (docs/virtual-controller.md).
+const DefaultRemoteTimeout = 500 * time.Millisecond
+
+// Options configures an Engine. SourceError/SinkError carry the
+// friendly problem+fix text from a failed OpenLocal/OpenVirtual so
+// Status can explain a missing half instead of failing the room:
+// each half degrades independently (no local pad still injects the
+// friend; no virtual pad still sends your inputs).
+type Options struct {
+	Player        uint8         // 1 creator, 2 joiner
+	Interval      time.Duration // poll cadence; default FrameInterval
+	RemoteTimeout time.Duration // default DefaultRemoteTimeout
+	SourceError   string
+	SinkError     string
+}
+
+// Status is the plain-language controller state for GUI/CLI.
+type Status struct {
+	LocalConnected bool   `json:"local_connected"`
+	LocalIndex     int    `json:"local_index"`
+	VirtualReady   bool   `json:"virtual_ready"`
+	Stale          bool   `json:"stale"` // friend silent, pad neutralized
+	FramesSent     uint64 `json:"frames_sent"`
+	FramesReceived uint64 `json:"frames_received"`
+	SendErrors     uint64 `json:"send_errors"`
+	Message        string `json:"message"`
+}
+
+// Engine is the 60Hz bridge state machine: poll local -> send
+// frame; drain remote frames -> submit newest to the virtual pad;
+// watchdog -> neutral on silence. Step is one tick and is driven
+// directly in tests; Run ticks it on a bounded goroutine (the
+// caller's) until context cancel or Close. Either half may be nil
+// (see Options). All methods are safe for concurrent use; Step and
+// Close serialize so neutral-on-close can never interleave with a
+// submit.
+type Engine struct {
+	src    Source
+	sink   Sink
+	send   SendFunc
+	remote <-chan netplay.Frame
+	opts   Options
+
+	mu             sync.Mutex
+	closed         bool
+	done           chan struct{}
+	seq            uint32
+	localConnected bool
+	localErr       string
+	submitErr      string
+	seenRemote     bool
+	lastRemoteSeq  uint32
+	lastRemoteAt   time.Time
+	lastSubmitted  PadState
+	submittedOnce  bool
+	stale          bool
+	framesSent     uint64
+	framesReceived uint64
+	sendErrors     uint64
+}
+
+func NewEngine(src Source, sink Sink, send SendFunc, remote <-chan netplay.Frame, opts Options) *Engine {
+	if opts.Interval <= 0 {
+		opts.Interval = FrameInterval
+	}
+	if opts.RemoteTimeout <= 0 {
+		opts.RemoteTimeout = DefaultRemoteTimeout
+	}
+	if opts.Player == 0 {
+		opts.Player = 1
+	}
+	return &Engine{src: src, sink: sink, send: send, remote: remote,
+		opts: opts, done: make(chan struct{})}
+}
+
+// Step runs one tick at time now.
+func (e *Engine) Step(now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return
+	}
+	e.pollAndSend(now)
+	e.drainRemote(now)
+	if e.sink != nil && e.seenRemote && !e.stale &&
+		now.Sub(e.lastRemoteAt) > e.opts.RemoteTimeout {
+		// Friend went silent with (maybe) a stick held: force
+		// neutral once, then stay quiet until frames resume.
+		e.stale = true
+		e.submit(Neutral)
+	}
+}
+
+func (e *Engine) pollAndSend(now time.Time) {
+	pad := Neutral
+	e.localConnected = false
+	if e.src != nil {
+		p, connected, err := e.src.Poll()
+		switch {
+		case err != nil:
+			e.localErr = err.Error()
+		case connected:
+			pad, e.localConnected, e.localErr = Normalize(p), true, ""
+		default:
+			e.localErr = ""
+		}
+	}
+	e.seq++
+	if e.send == nil {
+		return
+	}
+	// A disconnected/absent local pad still sends neutral frames:
+	// the friend's virtual pad must never stick because ours died.
+	if err := e.send(ToFrame(pad, e.seq, e.opts.Player, now)); err != nil {
+		e.sendErrors++ // e.g. friend has not joined yet; peer stats explain
+		return
+	}
+	e.framesSent++
+}
+
+func (e *Engine) drainRemote(now time.Time) {
+	var newest PadState
+	accepted := false
+	for i := 0; i < maxDrainPerStep; i++ {
+		select {
+		case f, ok := <-e.remote:
+			if !ok {
+				e.remote = nil
+				goto drained
+			}
+			if e.seenRemote && f.Seq <= e.lastRemoteSeq {
+				continue // duplicate (redundancy) or out of order
+			}
+			e.seenRemote, e.lastRemoteSeq, e.lastRemoteAt = true, f.Seq, now
+			e.framesReceived++
+			newest, accepted = Normalize(FromFrame(f)), true
+		default:
+			goto drained
+		}
+	}
+drained:
+	if !accepted {
+		return
+	}
+	e.stale = false
+	if e.sink == nil {
+		return
+	}
+	if e.submittedOnce && newest == e.lastSubmitted {
+		return // no change: don't spam the driver at 60Hz
+	}
+	e.submit(newest)
+}
+
+// submit feeds the virtual pad and records the outcome for Status.
+// Errors are status, not fatal: a transient driver hiccup should
+// not kill the room, and the next changed frame retries.
+func (e *Engine) submit(p PadState) {
+	if e.sink == nil {
+		return
+	}
+	if err := e.sink.Submit(p); err != nil {
+		e.submitErr = err.Error()
+		return
+	}
+	e.submitErr = ""
+	e.lastSubmitted, e.submittedOnce = p, true
+}
+
+// Run ticks Step every Interval until ctx is cancelled or the
+// engine is closed, then neutralizes and closes both halves.
+// One goroutine, bounded by the caller's context.
+func (e *Engine) Run(ctx context.Context) {
+	ticker := time.NewTicker(e.opts.Interval)
+	defer ticker.Stop()
+	defer e.Close()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.done:
+			return
+		case now := <-ticker.C:
+			e.Step(now)
+		}
+	}
+}
+
+// Close submits neutral first (never leave a stuck stick), then
+// closes the virtual pad and the local source. Idempotent.
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	close(e.done)
+	if e.sink != nil {
+		_ = e.sink.Submit(Neutral)
+		_ = e.sink.Close()
+	}
+	if e.src != nil {
+		_ = e.src.Close()
+	}
+	e.mu.Unlock()
+}
+
+// Status snapshots the plain-language controller state.
+func (e *Engine) Status() Status {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := Status{
+		LocalConnected: e.localConnected,
+		LocalIndex:     -1,
+		VirtualReady:   e.sink != nil,
+		Stale:          e.stale,
+		FramesSent:     e.framesSent,
+		FramesReceived: e.framesReceived,
+		SendErrors:     e.sendErrors,
+	}
+	if e.src != nil {
+		st.LocalIndex = e.src.Index()
+	}
+	var parts []string
+	switch {
+	case e.src == nil && e.opts.SourceError != "":
+		parts = append(parts, e.opts.SourceError)
+	case e.src == nil:
+		parts = append(parts, "No local controller. Fix: plug in an Xbox/XInput pad before creating or joining the room.")
+	case e.localErr != "":
+		parts = append(parts, e.localErr)
+	case !e.localConnected:
+		parts = append(parts, "Your controller is not connected, so neutral inputs are being sent. Fix: plug it in (wired if possible); it is picked up automatically.")
+	}
+	switch {
+	case e.sink == nil && e.opts.SinkError != "":
+		parts = append(parts, e.opts.SinkError)
+	case e.sink == nil:
+		parts = append(parts, "Virtual pad unavailable, so your friend's inputs cannot reach PES yet. Fix: install ViGEmBus 1.22.0 (bundled in the pescoop installer), then reconnect the room.")
+	case e.submitErr != "":
+		parts = append(parts, e.submitErr)
+	}
+	if e.stale {
+		parts = append(parts, "Your friend's inputs stopped, so their virtual pad was set to neutral (no stuck stick). Fix: check the connection; it resumes by itself when frames return.")
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "Controller ready: your pad plays locally and your friend's inputs feed the virtual Xbox 360 pad in PES.")
+	}
+	st.Message = strings.Join(parts, " ")
+	return st
+}

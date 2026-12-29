@@ -36,6 +36,12 @@ func TestNetplayCreateJoinStopViaGUI(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), created.Netplay.RoomCode) {
 		t.Fatalf("status missing room code: %s", rec.Body.String())
 	}
+	// Controller bridge runs beside the room and reports plainly,
+	// even where pads/ViGEmBus are unavailable (CI).
+	if !strings.Contains(rec.Body.String(), `"controller"`) ||
+		!strings.Contains(rec.Body.String(), "virtual_ready") {
+		t.Fatalf("status missing controller state: %s", rec.Body.String())
+	}
 	// Bad code: friendly error, no crash.
 	rec = post(t, guest, "/api/netplay/join", `{"code":"hello"}`, true)
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Fix:") {
@@ -44,6 +50,11 @@ func TestNetplayCreateJoinStopViaGUI(t *testing.T) {
 	rec = post(t, host, "/api/netplay/stop", `{}`, true)
 	if rec.Code != 200 {
 		t.Fatalf("stop: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = get(t, host, "/api/status")
+	if strings.Contains(rec.Body.String(), `"controller"`) ||
+		strings.Contains(rec.Body.String(), created.Netplay.RoomCode) {
+		t.Fatalf("status should clear room+controller after stop: %s", rec.Body.String())
 	}
 	_ = time.Now
 }

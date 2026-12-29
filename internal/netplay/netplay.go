@@ -576,7 +576,8 @@ func listen(ctx context.Context, addr, name, role string, player uint8, token ui
 				// same local address; use that socket.
 				conn, p.conn = replacement, replacement
 				p.dscpOK.Store(tuneSocket(conn))
-				local = conn.LocalAddr().(*net.UDPAddr) // same address
+				// Replacement keeps the same local address, so
+				// ip/port above stay valid for the room code.
 			}
 			if err == nil {
 				ip, port = endpoint.IP.String(), endpoint.Port
@@ -602,7 +603,10 @@ func listen(ctx context.Context, addr, name, role string, player uint8, token ui
 	return p, nil
 }
 
-func (p *Peer) RoomCode() string      { return p.code }
+func (p *Peer) RoomCode() string { return p.code }
+
+// Player is this side's player number: creator 1, joiner 2.
+func (p *Peer) Player() uint8         { return p.player }
 func (p *Peer) Frames() <-chan Frame  { return p.frames }
 func (p *Peer) Jitter() *JitterBuffer { return p.jitter }
 

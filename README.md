@@ -63,7 +63,8 @@ First time it asks your name and folders, one minute. After that:
   other joins, we both load the same career and play.
 
 No terminal, no commands to remember. There is a CLI too
-(`pescoop start`, `finish`, `doctor`, `netplay create/join`, ...)
+(`pescoop start`, `finish`, `doctor`, `netplay create/join`,
+`controller status/test`, ...)
 if you like that, it does the same things.
 
 ## Honest status
@@ -72,8 +73,12 @@ This is early, and I want to be straight about what works:
 
 - The app, the GUI, the career sync with backups and turn lock,
   and the direct connection with room codes are built and tested.
-- Controller reading and virtual pad injection are the next step,
-  they need testing on real Windows PCs.
+- Controller reading (XInput, 60Hz) and virtual Xbox 360 pad
+  injection (ViGEmBus, talked to directly — no extra DLL) are
+  built and unit-tested, with neutral-on-disconnect so a pad can
+  never stick. They still need testing on real Windows PCs:
+  `pescoop controller test` mirrors your pad onto the virtual pad
+  so you can watch it in joy.cpl / PES settings.
 - The big open question: does PES 2013 stay in sync on two PCs if
   both get identical inputs? We haven't proven that yet. If a
   match drifts apart, the app detects it and we restart the match.
@@ -94,10 +99,9 @@ staticcheck, govulncheck). Releases are Windows exe only: bump
 `VERSION`, merge to main, and it auto-tags and publishes the zip
 with SHA-256 checksums.
 
-One known gap: the workflow files are not on GitHub yet, the app I
-push with doesn't have permission to add them. I'll add
-`.github/workflows/ci.yml` and `release.yml` once through the web
-UI, then CI and releases run on their own.
+The workflow files live on GitHub (added once through the web UI,
+since the app I push with can't add them), so CI and releases run
+on their own.
 
 I build this with the Matt Pocock skills workflow:
 grill-with-docs, to-spec, to-tickets, TDD, code review. Decisions
