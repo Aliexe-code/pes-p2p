@@ -1,0 +1,39 @@
+name: CI
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - name: gofmt
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - name: Windows vet (cross)
+        if: runner.os == 'Linux'
+        run: GOOS=windows go vet ./...
+      - name: Tests (race on Linux)
+        if: runner.os == 'Linux'
+        run: go test -race -coverprofile=coverage.out ./...
+      - name: Tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./...
+      - run: go build ./cmd/pescoop
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with: { name: coverage, path: coverage.out }
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
