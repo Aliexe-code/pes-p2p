@@ -2,6 +2,18 @@
 
 ## 2026-12-30
 
+- CI failure diagnosis: hosted quality job fails govulncheck
+  because setup-go installs Go from go.mod (1.26.0) and that
+  stdlib has 24 known vulnerabilities fixed by 1.26.12;
+  reproduced locally with GOTOOLCHAIN=go1.26.0 (fail) vs
+  go1.26.12 (clean). Local runs used go1.27.5, which hid it.
+  Fix: go.mod go 1.26.12, VERSION 0.2.3 for a fresh release
+  tag. All other hosted steps reproduced green locally
+  (gofmt/vet/windows-vet/race tests/windows test-compile/
+  staticcheck linux+windows/goreleaser check+snapshot build);
+  hosted windows-test and release status remain Ali-confirmed
+  (check-runs unreadable from the connector).
+
 - Adversarial review round (3 parallel reviewers + TDD fixes):
   web DNS-rebinding/origin/mutation-race, lock identity+atomicity,
   session acquire-before-pull/verify-before-rename/deletion

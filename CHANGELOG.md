@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.3 - 2026-12-30
+- CI fix: go.mod now requires Go 1.26.12. The workflows install
+  Go from go.mod, which pinned 1.26.0, and govulncheck correctly
+  failed the quality job on 24 standard-library vulnerabilities
+  fixed in 1.26.1-1.26.12 (net/http, crypto/tls, crypto/x509).
+  The released exe was also being built with that old stdlib.
+  Verified: govulncheck clean under go1.26.12, failing under
+  go1.26.0. VERSION bumped so the release workflow tags and
+  publishes fresh instead of skipping on an existing v0.2.2 tag.
+
 ## 0.2.2 - 2026-12-30
 - Adversarial review fixes (netplay/controller/session/web), TDD:
   dashboard refuses DNS-rebound hosts and foreign origins, token
