@@ -125,3 +125,11 @@ answers decide what I build next.
 
 That's it. Two friends, one team, one career. If it works the way
 I hope, we finally get the Master League we always wanted.
+
+## Entered the wrong save folder?
+
+Open the dashboard, scroll to Setup, press Edit setup and fix the
+path. Or press Reset setup to enter everything again. Both keep a
+backup of the old setup and never touch your saves. Command line:
+`pescoop setup edit --save-dir <folder>` or
+`pescoop setup reset --yes`.

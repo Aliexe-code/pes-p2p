@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -65,6 +64,7 @@ type Status struct {
 	Files      []FileInfo         `json:"files,omitempty"`
 	Career     *CareerCard        `json:"career,omitempty"`
 	Doctor     []coop.Check       `json:"doctor,omitempty"`
+	Warnings   []string           `json:"setup_warnings,omitempty"`
 	Netplay    *netplay.Stats     `json:"netplay,omitempty"`
 	Controller *controller.Status `json:"controller,omitempty"`
 }
@@ -96,6 +96,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.dashboard)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("POST /api/init", s.guard(s.init))
+	mux.HandleFunc("POST /api/setup/update", s.guard(s.setupUpdate))
+	mux.HandleFunc("POST /api/setup/reset", s.guard(s.setupReset))
 	mux.HandleFunc("POST /api/session/start", s.guard(s.session(true)))
 	mux.HandleFunc("POST /api/session/finish", s.guard(s.session(false)))
 	mux.HandleFunc("POST /api/lock", s.guard(s.lock(true)))
@@ -237,6 +239,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		st.Session = "No session running. Press Start session and the latest career is pulled for you."
 	}
 	st.Doctor = coop.Doctor(cfg)
+	st.Warnings, _ = coop.ValidateSetup(cfg)
 	s.netMu.Lock()
 	if s.peer != nil {
 		stats := s.peer.Stats()
@@ -250,26 +253,80 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, st)
 }
 
+type setupInput struct {
+	Player  string `json:"player"`
+	SaveDir string `json:"save_dir"`
+	SyncDir string `json:"sync_dir"`
+}
+
+func (in setupInput) config() coop.Config {
+	return coop.Config{Player: in.Player, SaveDir: in.SaveDir, SyncDir: in.SyncDir}
+}
+
 func (s *Server) init(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Player  string `json:"player"`
-		SaveDir string `json:"save_dir"`
-		SyncDir string `json:"sync_dir"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Player == "" || in.SaveDir == "" {
+	var in setupInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "Your name and the save folder are both needed."})
 		return
 	}
-	if info, err := os.Stat(in.SaveDir); err != nil || !info.IsDir() {
-		writeJSON(w, 400, map[string]string{"error": "That save folder does not exist. On Windows it is Documents\\KONAMI\\Pro Evolution Soccer 2013\\save"})
+	warnings, err := coop.ValidateSetup(in.config())
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	cfg := coop.Config{Player: in.Player, SaveDir: in.SaveDir, SyncDir: in.SyncDir}
-	if err := coop.SaveConfig(s.configPath, cfg); err != nil {
+	if err := coop.SaveConfig(s.configPath, in.config()); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]string{"message": "All set, " + in.Player + "!"})
+	msg := "All set, " + in.Player + "."
+	if len(warnings) > 0 {
+		msg += " Warning: " + warnings[0]
+	}
+	writeJSON(w, 200, map[string]string{"message": msg})
+}
+
+// setupUpdate fixes a wrong name/path without starting over. The
+// old setup is backed up and the install ID (lock identity) kept.
+func (s *Server) setupUpdate(w http.ResponseWriter, r *http.Request) {
+	var in setupInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "Your name and the save folder are both needed."})
+		return
+	}
+	warnings, err := coop.ValidateSetup(in.config())
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error() + " Nothing was changed."})
+		return
+	}
+	backup, err := coop.UpdateConfig(s.configPath, in.config(), s.now())
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	msg := "Setup updated. Old setup backup: " + backup
+	if len(warnings) > 0 {
+		msg += " Warning: " + warnings[0]
+	}
+	writeJSON(w, 200, map[string]string{"message": msg})
+}
+
+// setupReset clears the setup so the form shows again. Needs an
+// explicit confirm; saves and the shared folder are not touched.
+func (s *Server) setupReset(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Confirm bool `json:"confirm"`
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	if !in.Confirm {
+		writeJSON(w, 400, map[string]string{"error": "Reset was not confirmed, nothing was changed."})
+		return
+	}
+	backup, err := coop.ResetConfig(s.configPath, s.now())
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]string{"message": "Setup reset. Fill the form again. Old setup backup: " + backup + ". Your saves were not touched."})
 }
 
 func (s *Server) lock(acquire bool) http.HandlerFunc {

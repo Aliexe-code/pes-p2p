@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.4 - 2026-12-30
+- Fix a wrong setup without starting over: dashboard Setup card
+  with Edit setup (prefilled form) and Reset setup (confirm first),
+  CLI `pescoop setup`, `setup edit`, `setup reset --yes`. Edit and
+  reset back up the old config first and never touch saves; edit
+  keeps the install ID so a held turn lock stays yours.
+- Setup validation: save/shared folders must exist, and a folder
+  with no FL*.bin/EDIT.bin warns it is probably the wrong path.
+- Frontend: all icons and emojis removed, plain text only.
+
 ## 0.2.3 - 2026-12-30
 - CI fix: go.mod now requires Go 1.26.12. The workflows install
   Go from go.mod, which pinned 1.26.0, and govulncheck correctly

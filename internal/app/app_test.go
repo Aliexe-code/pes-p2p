@@ -82,7 +82,7 @@ func TestCLISessionStartFinish(t *testing.T) {
 		return out.String()
 	}
 	run("init", "--save-dir", save, "--player", "Ali", "--sync-dir", shared)
-	if s := run("start"); !strings.Contains(s, "Session started") || !strings.Contains(s, "✔") {
+	if s := run("start"); !strings.Contains(s, "Session started") || !strings.Contains(s, "Done:") {
 		t.Fatal(s)
 	}
 	if s := run("finish"); !strings.Contains(s, "Session finished") {
@@ -107,5 +107,38 @@ func TestControllerStatusReportsBothHalves(t *testing.T) {
 	if err := Run([]string{"help"}, &help); err != nil ||
 		!strings.Contains(help.String(), "controller test") {
 		t.Fatalf("help should list controller commands: %v %s", err, help.String())
+	}
+}
+
+func TestCLISetupEditAndReset(t *testing.T) {
+	save, wrong := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(save, "FL01.bin"), []byte("career"), 0o600)
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	var out bytes.Buffer
+	run := func(args ...string) string {
+		out.Reset()
+		if err := Run(append([]string{"--config", cfg}, args...), &out); err != nil {
+			t.Fatalf("%v: %v (%s)", args, err, out.String())
+		}
+		return out.String()
+	}
+	if s := run("init", "--save-dir", wrong, "--player", "Ali"); !strings.Contains(s, "Warning:") {
+		t.Fatalf("wrong folder should warn: %s", s)
+	}
+	if s := run("setup", "edit", "--save-dir", save); !strings.Contains(s, "backup") {
+		t.Fatalf("edit: %s", s)
+	}
+	if s := run("setup"); !strings.Contains(s, save) {
+		t.Fatalf("setup show: %s", s)
+	}
+	out.Reset()
+	if err := Run([]string{"--config", cfg, "setup", "reset"}, &out); err == nil {
+		t.Fatal("reset without --yes should refuse")
+	}
+	if s := run("setup", "reset", "--yes"); !strings.Contains(s, "backup") {
+		t.Fatalf("reset: %s", s)
+	}
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		t.Fatalf("config should be gone: %v", err)
 	}
 }

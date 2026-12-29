@@ -268,17 +268,17 @@ func StartSession(ctx context.Context, cfg Config, now time.Time, force bool) (S
 		return SessionSummary{}, fmt.Errorf("could not record the session in the shared folder. Fix: check the shared folder is writable and syncing (%w)", err)
 	}
 	sum.Hashes = hashLines(baseline)
-	backupStep := "✔ Your previous save backed up before anything was overwritten"
+	backupStep := "Done: Your previous save backed up before anything was overwritten"
 	if sum.Backup == "" {
-		backupStep = "✔ No previous local save to back up (first session on this PC)"
+		backupStep = "Done: No previous local save to back up (first session on this PC)"
 	}
 	sum.Checklist = []string{
-		"✔ Turn is yours — nobody else can take the career",
-		"✔ Latest shared career copied to your save folder (hash-verified)",
+		"Done: Turn is yours — nobody else can take the career",
+		"Done: Latest shared career copied to your save folder (hash-verified)",
 		backupStep,
-		"▶ Open PES 2013 and load the Master League",
-		"▶ Match together? Create or join a room in pescoop, then both load the same career in PES 2013",
-		"▶ When done: save in-game, close PES, press Finish session",
+		"Next: Open PES 2013 and load the Master League",
+		"Next: Match together? Create or join a room in pescoop, then both load the same career in PES 2013",
+		"Next: When done: save in-game, close PES, press Finish session",
 	}
 	if len(sum.Pulled) > 0 {
 		sum.Message = fmt.Sprintf("Session started, %s. Pulled %d save file(s) from the shared folder; the career is yours.", cfg.Player, len(sum.Pulled))
@@ -353,10 +353,10 @@ func FinishSession(ctx context.Context, cfg Config, now time.Time, force bool) (
 	}
 	sum.Hashes = hashLines(local.Files)
 	sum.Checklist = []string{
-		"✔ Career backed up",
-		"✔ Latest save copied to the shared folder (hash-verified)",
-		"✔ Turn released — your friend can Start session now",
-		"▶ Wait for Syncthing/Drive to finish syncing before your friend plays",
+		"Done: Career backed up",
+		"Done: Latest save copied to the shared folder (hash-verified)",
+		"Done: Turn released — your friend can Start session now",
+		"Next: Wait for Syncthing/Drive to finish syncing before your friend plays",
 	}
 	sum.Message = fmt.Sprintf("Session finished, %s (%s). %s Your friend can play now.",
 		cfg.Player, sum.Duration.Round(time.Minute), strings.Join(sum.Hashes, ", "))

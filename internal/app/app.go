@@ -28,6 +28,8 @@ Usage: pescoop [--config path] <command> [flags]
 Commands:
   gui     [--port N] [--no-open]   open the dashboard (default with no command)
   init    --save-dir DIR --player NAME [--sync-dir DIR]
+  setup   [edit --save-dir DIR --player NAME --sync-dir DIR | reset --yes]
+          show, fix, or reset your setup (old setup is backed up)
   start   [--force]        Start session: backup, pull shared career, take turn
   finish  [--force]        Finish session: backup, push career, release turn
   lock    [--force]        take the turn (only one player plays the career)
@@ -73,6 +75,8 @@ func Run(args []string, out io.Writer) error {
 		return cmdGUI(configPath, cmdArgs, out)
 	case "init":
 		return cmdInit(configPath, cmdArgs, out)
+	case "setup":
+		return cmdSetup(configPath, cmdArgs, out)
 	case "netplay":
 		return cmdNetplay(configPath, cmdArgs, out)
 	case "controller":
@@ -146,16 +150,90 @@ func cmdInit(configPath string, args []string, out io.Writer) error {
 	if *saveDir == "" || *player == "" {
 		return fmt.Errorf("setup needs your name and the save folder. Fix: pescoop init --player YourName --save-dir <PES save folder>, or just double-click pescoop for the setup form")
 	}
-	if info, err := os.Stat(*saveDir); err != nil || !info.IsDir() {
-		return fmt.Errorf("save folder %s does not exist. Fix: point --save-dir at Documents\\KONAMI\\Pro Evolution Soccer 2013\\save (create the career in PES first if the folder is missing)", *saveDir)
-	}
 	cfg := coop.Config{Player: *player, SaveDir: *saveDir, SyncDir: *syncDir}
-	if err := coop.SaveConfig(configPath, cfg); err != nil {
+	warnings, err := coop.ValidateSetup(cfg)
+	if err != nil {
+		return err
+	}
+	backup, err := coop.UpdateConfig(configPath, cfg, time.Now())
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "initialized for %s\n  save dir: %s\n  sync dir: %s\n  config:   %s\n",
 		cfg.Player, cfg.SaveDir, firstNonEmpty(cfg.SyncDir, cfg.SaveDir), configPath)
+	if backup != "" {
+		fmt.Fprintf(out, "  old setup backup: %s\n", backup)
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(out, "Warning: %s\n", w)
+	}
 	return nil
+}
+
+// cmdSetup shows, edits, or resets the setup. Edit keeps fields you
+// do not pass; reset needs --yes. Both back up the old config.
+func cmdSetup(configPath string, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		cfg, err := coop.LoadConfig(configPath)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "player: %s\nsave dir: %s\nsync dir: %s\nconfig: %s\nFix a wrong path: pescoop setup edit --save-dir <PES save folder>\nStart over: pescoop setup reset --yes\n",
+			cfg.Player, cfg.SaveDir, cfg.SyncDir, configPath)
+		if warnings, _ := coop.ValidateSetup(cfg); len(warnings) > 0 {
+			for _, w := range warnings {
+				fmt.Fprintf(out, "Warning: %s\n", w)
+			}
+		}
+		return nil
+	}
+	switch args[0] {
+	case "edit":
+		cfg, err := coop.LoadConfig(configPath)
+		if err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("setup edit", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		saveDir := fs.String("save-dir", cfg.SaveDir, "PES 2013 save folder")
+		player := fs.String("player", cfg.Player, "your name")
+		syncDir := fs.String("sync-dir", cfg.SyncDir, "shared folder")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		cfg.Player, cfg.SaveDir, cfg.SyncDir = *player, *saveDir, *syncDir
+		warnings, err := coop.ValidateSetup(cfg)
+		if err != nil {
+			return fmt.Errorf("%w Nothing was changed.", err)
+		}
+		backup, err := coop.UpdateConfig(configPath, cfg, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "setup updated\n  save dir: %s\n  sync dir: %s\n  old setup backup: %s\n",
+			cfg.SaveDir, cfg.SyncDir, backup)
+		for _, w := range warnings {
+			fmt.Fprintf(out, "Warning: %s\n", w)
+		}
+		return nil
+	case "reset":
+		fs := flag.NewFlagSet("setup reset", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		yes := fs.Bool("yes", false, "confirm reset")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if !*yes {
+			return fmt.Errorf("reset was not confirmed, nothing was changed. Fix: pescoop setup reset --yes (your saves are not touched, the old setup is backed up)")
+		}
+		backup, err := coop.ResetConfig(configPath, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "setup reset. Run pescoop init or open the dashboard to set up again.\n  old setup backup: %s\n", backup)
+		return nil
+	}
+	return fmt.Errorf("unknown setup command %q. Fix: pescoop setup, pescoop setup edit --save-dir <folder>, or pescoop setup reset --yes", args[0])
 }
 
 func firstNonEmpty(a, b string) string {

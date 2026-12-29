@@ -2,6 +2,12 @@
 
 ## 2026-12-30
 
+- Setup fix/reset (Ali entered wrong /save path, TDD): dashboard
+  Setup card Edit setup/Reset setup with confirm, CLI setup/edit/
+  reset --yes, config backup before edit/reset, install ID kept,
+  save-path validation with no-save-files warning. Frontend icons
+  and emojis removed, plain text. VERSION 0.2.4.
+
 - CI failure diagnosis: hosted quality job fails govulncheck
   because setup-go installs Go from go.mod (1.26.0) and that
   stdlib has 24 known vulnerabilities fixed by 1.26.12;
