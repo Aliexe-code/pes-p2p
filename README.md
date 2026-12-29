@@ -1,158 +1,86 @@
-# pescoop — PES 2013 co-op Master League companion
+# pes-p2p
 
-Two friends, different cities, one Master League career, same team.
-One player creates the career; the other joins matches and controls
-players alongside them. This tool keeps the shared career safe
-between sessions. It never modifies the game or the save format.
+Hi, I'm Ali. Me and my friend are big fans of PES 2013, and we
+always wanted to play Master League together. Same team, same
+career, making the transfers and tactics decisions together.
 
-## Architecture
+The problem is simple: we don't live in the same city, and PES 2013
+has no online co-op for Master League. I didn't want streaming
+apps where one of us watches the other one's screen. I want both
+of us to open the game on our own PCs and connect to the same
+career, from inside our own app. So I'm building that.
 
-Direct connection, no streaming, no third-party app. Each PC runs
-its own PES 2013; pescoop itself connects the two games.
-Locked by grill-with-docs: see `CONTEXT.md` and
-`docs/adr/0001-direct-p2p-input-sync.md`.
+## The idea
 
-1. **Matches together — direct P2P input sync.** One player
-   creates a room and sends the `PES-…` code; the friend joins.
-   The code carries the creator's public address, discovered via
-   STUN on the room socket, and both sides hole-punch NAT with
-   simultaneous hellos — no port forwarding on most routers.
-   Controller inputs sync per frame over small UDP packets
-   (timestamped frames, adaptive redundancy, jitter buffer,
-   jitter-aware delay lockstep, DSCP EF, 250ms NAT keepalive),
-   and each PC
-   feeds the friend's inputs to PES as a virtual Xbox 360 pad
-   (ViGEmBus driver, bundled in the installer). Same team:
-   creator player 1, joiner player 2. Checkpoint hashes detect
-   desync; v1 answer is restart the match. No voice in v1.
-   Honest limit: this needs PES 2013 to be deterministic for
-   identical inputs — unproven until the two-PC spike in
-   `docs/determinism-spike.md`. Injection design:
-   `docs/virtual-controller.md`.
+- I create the Master League and pick our team.
+- My friend joins from his PC with a room code.
+- We play matches together, same team. I'm player 1, he's player 2.
+- Between matches, either of us can play a week alone. The career
+  save syncs, so the story continues for both of us.
+- Transfers and tactics we discuss together when we're both online.
 
-2. **Career between matches — save sync + turn lock.** The Master
-   League save (`FL*.bin`) and option file (`EDIT.bin`) live in
-   `Documents\KONAMI\Pro Evolution Soccer 2013\save`. Both players
-   sync that folder (Syncthing recommended). Only one player
-   advances the career at a time — Start/Finish session is the
-   turn token, with backups and a hash conflict guard.
+No streaming. No third-party app between us. The connection is
+direct, PC to PC.
 
-3. **Joint decisions.** Transfers and tactics: discuss live when
-   both are online. Solo sessions follow whatever rules you agree.
+## How it works
 
-Why Go: networking, goroutines, file sync, and a single static
-Windows binary. Only pescoop.exe + PES 2013 (same patch) on each
-PC; the friend installs nothing else.
+Our app (`pescoop.exe`) does three jobs:
 
-## GUI (the simple way)
+1. **Connects us.** One of us creates a room and sends the code,
+   the other joins. It finds our public addresses and punches
+   through the routers, so normally no port forwarding.
+2. **Syncs our controllers.** During a match, both games get the
+   same inputs every frame over UDP, with a small delay buffer so
+   the match stays smooth. My friend's controller shows up in my
+   game as a virtual Xbox 360 pad, and mine in his.
+3. **Keeps the career safe.** The Master League save syncs between
+   sessions. Only one of us advances the career at a time, the app
+   backs up the save before touching anything, and if something
+   conflicts it stops and tells us plainly instead of overwriting
+   someone's week.
 
-Double-click `pescoop.exe` (or run `pescoop gui`): a dashboard opens
-in your browser. First run asks your name + folders once. After that:
-one giant **Start session / Finish session** button, plus Backup, Sync check,
-setup health, direct P2P room create/join with ping, a career card (save age/size/hash, last backup, sync freshness), and a session checklist. No terminal,
-no commands to remember. The CLI below does the same things.
+I wrote it in Go because I want one small Windows exe, fast
+networking with goroutines, and no big runtime to install.
 
-## Session flow
+## Using it
 
-One click each way (GUI button or CLI):
+Both of us need:
 
-```text
-pescoop start    # checks the turn is free, backs up your save,
-                 # pulls the latest shared career (hash-verified),
-                 # takes the turn, shows the checklist
-# play in PES 2013, save in-game, close PES
-pescoop finish   # backs up, pushes your career to the shared
-                 # folder (hash-verified), releases the turn,
-                 # prints a summary
-# wait for Syncthing/Drive to finish syncing; friend starts
-```
+- PES 2013, exactly the same version and patch. This is not
+  optional, different patches will break the shared career.
+- `pescoop.exe` (the installer includes the virtual controller
+  driver).
+- The save folder synced between us, we use Syncthing.
+- Wired internet if possible. Wi-Fi adds delay you can feel.
 
-Conflict guard: hashes of local vs shared vs the last-synced
-baseline (`pescoop.session.json` in the shared folder) must agree,
-or start/finish refuse with a plain-language fix instead of
-overwriting anyone's session. `--force` only after you both agree
-— your save is backed up before anything is overwritten either
-way. Hashing/copying run on a bounded worker pool (4) with context
-cancellation; benchmarks cover start/finish/manifest/copy.
+Then it's simple. Double-click `pescoop.exe`, a dashboard opens.
+First time it asks your name and folders, one minute. After that:
 
-## Setup (both players)
+- **Start session** when it's your turn to play the career.
+- Play in PES, save in the game.
+- **Finish session** and the career goes back to the shared folder.
+- For a match together: one creates a room, sends the code, the
+  other joins, we both load the same career and play.
 
-1. Same PES 2013 version and patch on both PCs. Non-negotiable:
-   mismatched patches corrupt shared careers.
-2. Install pescoop on both PCs (installer includes the ViGEmBus
-   virtual controller driver). Allow pescoop through Windows
-   Firewall. Across cities the room code's STUN public address +
-   NAT hole punching usually just works; if your router/ISP is
-   symmetric NAT/CGNAT, forward UDP 27513 on the creator's router.
-   Wired Ethernet both sides — see `docs/low-latency.md`.
-3. Sync the save folder with Syncthing (or Drive/Dropbox).
-4. Build or download `pescoop.exe`, then:
+No terminal, no commands to remember. There is a CLI too
+(`pescoop start`, `finish`, `doctor`, `netplay create/join`, ...)
+if you like that, it does the same things.
 
-```powershell
-pescoop init --save-dir "$env:USERPROFILE\Documents\KONAMI\Pro Evolution Soccer 2013\save" --player Ali
-pescoop doctor
-```
+## Honest status
 
-5. One player creates the Master League, picks the team, saves,
-   syncs. Friend confirms with `pescoop sync-check`. For a match:
-   create a room in pescoop, send the code, friend joins, both
-   load the same career and play same team P1/P2.
+This is early, and I want to be straight about what works:
 
-## Commands
-
-| Command | What it does |
-| --- | --- |
-| `gui [--port N] [--no-open]` | Open the dashboard (also: no command at all) |
-| `init --save-dir DIR --player NAME [--sync-dir DIR]` | Save local config |
-| `start [--force]` | Start session: backup + pull shared career + take turn |
-| `finish [--force]` | Finish session: backup + push career + release turn + summary |
-| `lock [--force]` | Take the turn (stale locks auto-expire after 6h) |
-| `unlock [--force]` | Release the turn |
-| `status` | Turn holder, save files, short hashes |
-| `backup [--label NAME]` | Dated copy of `FL*.bin`/`EDIT.bin` + manifest |
-| `sync-check --against DIR` | Hash-compare save files with another folder |
-| `doctor` | Check save dir, career files, ViGEmBus, XInput, PES 2013 |
-| `netplay create [--stun off\|host:port,...]` / `join CODE` | Direct P2P room (STUN public code + hole punch), or join friend's room |
-| `inspect` | Career files: size, age, hash, header, last backup, sync freshness (read-only) |
-| `diff-saves A B` | Byte ranges changed between two save copies (read-only research) |
-| `funds-scan FILE [MIN MAX]` | EXPERIMENTAL candidate money values; most are coincidence, nothing modified |
-
-`--force` overrides the other player's lock. Only with their agreement.
-
-## Safety rules
-
-- Never both play the career at once. The lock exists for this.
-- Back up before big moments (derby, transfer deadline, season end).
-- Nobody edits the save with external editors mid-season unless both agree.
-- If sync reports a conflict, stop, compare hashes, restore the
-  newest backup, and replay the lost week. Backups make this boring.
-
-## What Ali needs to do (once)
-
-1. Create the GitHub repo `Aliexe-code/pes-coop` (private is fine).
-2. Tell Muse it exists: Muse pushes everything and opens the PR.
-   Note: Muse's GitHub app cannot push `.github/workflows/` files;
-   if that blocks, Ali adds `ci.yml` + `release.yml` once via the
-   GitHub web UI (copy from this repo), or grants the app workflow
-   permission. Everything else is automated.
-3. In repo Settings: enable Actions (default on). No secrets needed;
-   releases use the built-in GITHUB_TOKEN. Do not add tag-protection
-   rules that block github-actions[bot], or auto-tagging breaks.
-4. Both players: sync the save folder (Syncthing), download
-   `pescoop.exe` from Releases, double-click, 1-minute setup.
-   Allow pescoop through Windows Firewall; forward UDP 27513 on
-   the creator's router only if hole punching fails
-   (`docs/low-latency.md`).
-5. First release: VERSION is already 0.2.0, so the first push to main
-   auto-tags v0.2.0 and publishes the .exe + checksums.txt.
-   Future releases: bump VERSION, merge to main, done.
-
-## Releases
-
-Windows .exe only (both players are on Windows): GoReleaser builds
-`pescoop_<version>_windows_amd64.zip` + `checksums.txt` (SHA-256).
-Verify a download: `certutil -hashfile pescoop.exe SHA256` and
-compare with checksums.txt. `pescoop version` prints the version.
+- The app, the GUI, the career sync with backups and turn lock,
+  and the direct connection with room codes are built and tested.
+- Controller reading and virtual pad injection are the next step,
+  they need testing on real Windows PCs.
+- The big open question: does PES 2013 stay in sync on two PCs if
+  both get identical inputs? We haven't proven that yet. If a
+  match drifts apart, the app detects it and we restart the match.
+  The two-PC test decides how far this design goes.
+- Some routers and ISPs (symmetric NAT / CGNAT) may still need a
+  forwarded UDP port, 27513, on the room creator's side.
+- No voice chat in the app. We just use a normal call.
 
 ## Development
 
@@ -161,4 +89,28 @@ make ci      # gofmt, vet, race tests, build
 make cross   # Windows + Linux binaries
 ```
 
-See `AGENTS.md` for the workflow and `PROGRESS.md` for the dated log.
+CI runs on GitHub Actions (Ubuntu + Windows, race tests, coverage,
+staticcheck, govulncheck). Releases are Windows exe only: bump
+`VERSION`, merge to main, and it auto-tags and publishes the zip
+with SHA-256 checksums.
+
+One known gap: the workflow files are not on GitHub yet, the app I
+push with doesn't have permission to add them. I'll add
+`.github/workflows/ci.yml` and `release.yml` once through the web
+UI, then CI and releases run on their own.
+
+I build this with the Matt Pocock skills workflow:
+grill-with-docs, to-spec, to-tickets, TDD, code review. Decisions
+are in `CONTEXT.md` and `docs/adr/`, progress in `PROGRESS.md`.
+
+## Rules we play by
+
+- Never both play the career at the same time.
+- Back up before derbies, transfer deadlines, and season ends.
+- Nobody edits the save with external tools mid-season unless we
+  both agree.
+- If sync says conflict, stop and sort it out. Backups make it
+  boring, and boring is good.
+
+That's it. Two friends, one team, one career. If it works the way
+I hope, we finally get the Master League we always wanted.
