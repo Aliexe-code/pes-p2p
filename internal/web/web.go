@@ -129,6 +129,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/netplay/join", s.guardNet(s.netplayJoin))
 	mux.HandleFunc("POST /api/netplay/stop", s.guardNet(s.netplayStop))
 	mux.HandleFunc("POST /api/netplay/punch", s.guardNet(s.netplayPunch))
+	mux.HandleFunc("POST /api/netplay/sync-start", s.guardNet(s.netplaySyncStart))
 	return s.recoverWrap(s.hostGuard(mux))
 }
 
@@ -693,4 +694,30 @@ func (s *Server) netplayStop(w http.ResponseWriter, r *http.Request) {
 	s.netMu.Unlock()
 	stopRoom(peer, engine, cancel)
 	writeJSON(w, 200, map[string]string{"message": "Disconnected. Virtual pad removed, your career save is untouched."})
+}
+
+// netplaySyncStart: creator-authoritative countdown (ADR-0002).
+// Both dashboards count to the same epoch; both confirm kick-off
+// at zero; engine frame numbering aligns at zero.
+func (s *Server) netplaySyncStart(w http.ResponseWriter, r *http.Request) {
+	s.netMu.Lock()
+	peer, engine := s.peer, s.engine
+	s.netMu.Unlock()
+	if peer == nil {
+		writeJSON(w, 409, map[string]string{"error": "Error [SYNC_NO_ROOM] step=sync-start. Problem: no room open. Exact fix: create room, friend joins and Connected shows, then Sync start."})
+		return
+	}
+	epoch, start, err := peer.ScheduleSyncStart(3 * time.Second)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "Error [SYNC_START_FAILED] step=sync-start target=friend PC. Problem: " + err.Error()})
+		return
+	}
+	if engine != nil {
+		go func() {
+			time.Sleep(time.Until(start))
+			engine.Align()
+		}()
+	}
+	log.Printf("pescoop: sync start epoch %d at %s", epoch, start.Format(time.RFC3339Nano))
+	writeJSON(w, 200, map[string]string{"message": "Sync start sent. Both watch countdown, both confirm kick-off at GO. Same save, same team, side select done before countdown."})
 }

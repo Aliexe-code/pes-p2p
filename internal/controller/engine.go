@@ -48,6 +48,8 @@ type Options struct {
 	RemoteTimeout time.Duration // default DefaultRemoteTimeout
 	SourceError   string
 	SinkError     string
+	DelayFrames   int
+	DelayFunc     func() int
 }
 
 // Status is the plain-language controller state for GUI/CLI.
@@ -59,6 +61,9 @@ type Status struct {
 	FramesSent     uint64 `json:"frames_sent"`
 	FramesReceived uint64 `json:"frames_received"`
 	SendErrors     uint64 `json:"send_errors"`
+	DelayApplied   int    `json:"delay_applied"`
+	FramesApplied  uint64 `json:"frames_applied"`
+	AlignRepeats   uint64 `json:"align_repeats"`
 	Message        string `json:"message"`
 }
 
@@ -94,6 +99,15 @@ type Engine struct {
 	framesSent       uint64
 	framesReceived   uint64
 	sendErrors       uint64
+	tick             uint64
+	queue            []queuedPad
+	framesApplied    uint64
+	alignRepeats     uint64
+}
+
+type queuedPad struct {
+	release uint64
+	pad     PadState
 }
 
 func NewEngine(src Source, sink Sink, send SendFunc, remote <-chan netplay.Frame, opts Options) *Engine {
@@ -117,8 +131,10 @@ func (e *Engine) Step(now time.Time) {
 	if e.closed {
 		return
 	}
+	e.tick++
 	e.pollAndSend(now)
 	e.drainRemote(now)
+	e.releaseDue()
 	if e.sink != nil && e.seenRemote && !e.stale &&
 		now.Sub(e.lastRemoteAt) > e.opts.RemoteTimeout {
 		// Friend went silent with (maybe) a stick held: force
@@ -190,13 +206,69 @@ drained:
 	if e.sink == nil {
 		return
 	}
+	// Lockstep alignment (ADR-0002): hold friend frame DelayFrames
+	// ticks so it lands on same game frame both PCs. Injecting on
+	// arrival guarantees different-frame application = two matches.
+	e.queue = append(e.queue, queuedPad{release: e.tick + uint64(e.delayFrames()), pad: newest})
+	if len(e.queue) > 64 {
+		e.queue = e.queue[len(e.queue)-64:]
+	}
+}
+
+func (e *Engine) delayFrames() int {
+	d := e.opts.DelayFrames
+	if e.opts.DelayFunc != nil {
+		d = e.opts.DelayFunc()
+	}
+	if d < 0 {
+		d = 0
+	}
+	if d > 12 {
+		d = 12
+	}
+	return d
+}
+
+func (e *Engine) releaseDue() {
+	if e.sink == nil {
+		return
+	}
+	var due *PadState
+	keep := e.queue[:0]
+	for _, q := range e.queue {
+		if q.release <= e.tick {
+			pad := q.pad
+			due = &pad
+		} else {
+			keep = append(keep, q)
+		}
+	}
+	e.queue = keep
+	if due == nil {
+		if e.seenRemote && !e.stale && e.submittedOnce {
+			e.alignRepeats++
+		}
+		return
+	}
 	e.ticksSinceSubmit++
-	if e.submittedOnce && newest == e.lastSubmitted && e.ticksSinceSubmit < 30 {
-		return // no change: don't spam the driver at 60Hz
+	if e.submittedOnce && *due == e.lastSubmitted && e.ticksSinceSubmit < 30 {
+		e.framesApplied++
+		return
 	}
-	if e.submit(newest) {
+	if e.submit(*due) {
 		e.ticksSinceSubmit = 0
+		e.framesApplied++
 	}
+}
+
+// Align resets numbering at authoritative sync epoch (countdown zero).
+func (e *Engine) Align() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.seq, e.tick = 0, 0
+	e.queue = nil
+	e.seenRemote, e.stale = false, false
+	e.lastRemoteSeq = 0
 }
 
 // submit feeds the virtual pad and records the outcome for Status.
@@ -266,6 +338,9 @@ func (e *Engine) Status() Status {
 		FramesSent:     e.framesSent,
 		FramesReceived: e.framesReceived,
 		SendErrors:     e.sendErrors,
+		DelayApplied:   e.delayFrames(),
+		FramesApplied:  e.framesApplied,
+		AlignRepeats:   e.alignRepeats,
 	}
 	if e.src != nil {
 		st.LocalIndex = e.src.Index()

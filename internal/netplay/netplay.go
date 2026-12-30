@@ -113,6 +113,9 @@ const (
 	KindPong       uint8 = 4
 	KindCheckpoint uint8 = 5
 	KindBye        uint8 = 6
+	KindSyncStart  uint8 = 7 // creator-authoritative match start epoch
+	KindSyncAck    uint8 = 8
+	KindState      uint8 = 9 // live state checkpoint hash exchange
 )
 
 const (
@@ -133,14 +136,15 @@ type Packet struct {
 	SentAt  time.Time
 	Name    string // hello only
 	Frames  []Frame
-	Hash    [32]byte // checkpoint only
+	Hash    [32]byte // checkpoint/state only
 	HasHash bool
+	StartAt time.Time // sync-start only: authoritative epoch (creator clock, offset-corrected by receiver RTT/2)
 }
 
 const maxNameLen = 64
 
 func EncodePacket(p Packet) ([]byte, error) {
-	if p.Kind < KindHello || p.Kind > KindBye {
+	if p.Kind < KindHello || p.Kind > KindState {
 		return nil, fmt.Errorf("unknown packet kind %d. Fix: update pescoop on both PCs", p.Kind)
 	}
 	if len(p.Name) > maxNameLen {
@@ -169,6 +173,9 @@ func EncodePacket(p Packet) ([]byte, error) {
 	if p.Kind == KindHello {
 		buf = append(buf, p.Name...)
 	}
+	if p.Kind == KindSyncStart || p.Kind == KindSyncAck {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(p.StartAt.UnixNano()))
+	}
 	if p.HasHash {
 		buf = append(buf, p.Hash[:]...)
 	}
@@ -182,7 +189,7 @@ func DecodePacket(b []byte) (Packet, error) {
 	}
 	p := Packet{Kind: b[5], Player: b[6], Token: binary.BigEndian.Uint32(b[8:12]),
 		Seq: binary.BigEndian.Uint32(b[12:16]), SentAt: time.Unix(0, int64(binary.BigEndian.Uint64(b[16:24])))}
-	if b[5] < KindHello || b[5] > KindBye {
+	if b[5] < KindHello || b[5] > KindState {
 		return Packet{}, bad
 	}
 	count := int(b[7])
@@ -215,6 +222,12 @@ func DecodePacket(b []byte) (Packet, error) {
 			return Packet{}, bad
 		}
 		p.Name = string(rest)
+	case (p.Kind == KindSyncStart || p.Kind == KindSyncAck) && len(rest) >= 8:
+		p.StartAt = time.Unix(0, int64(binary.BigEndian.Uint64(rest[:8])))
+		if len(rest) == 40 {
+			copy(p.Hash[:], rest[8:])
+			p.HasHash = true
+		}
 	case len(rest) == 32:
 		copy(p.Hash[:], rest)
 		p.HasHash = true
@@ -505,6 +518,13 @@ type Stats struct {
 	PunchCode   string `json:"punch_code,omitempty"`
 	Sprayed     uint64 `json:"sprayed,omitempty"`
 	FirewallFix string `json:"firewall_fix,omitempty"`
+	SyncEpoch   uint32 `json:"sync_epoch,omitempty"`
+	SyncInMS    int64  `json:"sync_in_ms,omitempty"` // ms until authoritative start; negative = started ago
+	SyncAcked   bool   `json:"sync_acked,omitempty"`
+	StateSeq    uint32 `json:"state_seq,omitempty"`
+	StateLocal  string `json:"state_local,omitempty"`
+	StateRemote string `json:"state_remote,omitempty"`
+	StateMatch  string `json:"state_match,omitempty"` // unknown|match|DESYNC
 	Message     string `json:"message"`
 }
 
@@ -543,6 +563,13 @@ type Peer struct {
 	sprayed        uint64
 	roomIP         string // joiner: creator IP (any source port ok)
 	dscpOK         atomic.Bool
+	syncEpoch      uint32
+	syncStartAt    time.Time
+	syncAcked      bool
+	stateSeq       uint32
+	stateLocal     string
+	stateRemote    string
+	stateRemoteSeq uint32
 
 	jitter *JitterBuffer
 	frames chan Frame
@@ -1116,6 +1143,21 @@ func (p *Peer) recvLoop(ctx context.Context) {
 				default: // consumer slow: jitter stats still count it
 				}
 			}
+		case KindSyncStart:
+			p.handleSyncStart(pkt)
+		case KindSyncAck:
+			p.mu.Lock()
+			if pkt.Seq == p.syncEpoch {
+				p.syncAcked = true
+			}
+			p.mu.Unlock()
+		case KindState:
+			p.mu.Lock()
+			if pkt.HasHash {
+				p.stateRemote = fmt.Sprintf("%x", pkt.Hash[:8])
+				p.stateRemoteSeq = pkt.Seq
+			}
+			p.mu.Unlock()
 		case KindBye:
 			p.mu.Lock()
 			p.lastSeen = time.Time{}
@@ -1182,7 +1224,12 @@ func (p *Peer) Stats() Stats {
 		HellosSent:     p.hellosSent, PacketsIn: p.packetsIn,
 		NATType: p.natType, PortMap: p.portMapNote, Relay: p.relay,
 		PunchCode: p.punchCode, Sprayed: p.sprayed,
-		FirewallFix: FirewallFix()}
+		FirewallFix: FirewallFix(), SyncEpoch: p.syncEpoch, SyncAcked: p.syncAcked,
+		StateSeq: p.stateSeq, StateLocal: p.stateLocal, StateRemote: p.stateRemote}
+	if !p.syncStartAt.IsZero() {
+		st.SyncInMS = time.Until(p.syncStartAt).Milliseconds()
+	}
+	st.StateMatch = stateMatch(p.stateLocal, p.stateRemote, p.stateSeq, p.stateRemoteSeq)
 	if p.remote != nil {
 		st.PeerAddr = p.remote.String()
 	}

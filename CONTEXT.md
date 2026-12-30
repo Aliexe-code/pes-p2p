@@ -36,3 +36,8 @@ Locked by grill-with-docs with Ali, 2026-12-30. Yes to all:
 - **Turn**: who may advance the shared career right now (lock).
 - **Session**: Start (pull career + take turn) → play → Finish
   (push career + release turn).
+
+- **Creator authoritative (ADR-0002).** Creator schedules sync
+  start epoch; both confirm at GO; delay applied to inputs;
+  state checkpoints prove same match or DESYNC. Connected alone
+  is not same match.

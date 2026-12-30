@@ -77,6 +77,7 @@ async function netJoin(){const code=document.getElementById('roomcode').value.tr
  try{const d=await api('/api/netplay/join',{code});show(d.message);render()}
  catch(e){show(e.message,true)}}
 async function netStop(){await act('/api/netplay/stop')}
+async function netSync(){try{const d=await api('/api/netplay/sync-start',{});show(d.message);render()}catch(e){show(e.message,true)}}
 async function netPunch(){const code=document.getElementById('punchcode').value.trim();
  try{const d=await api('/api/netplay/punch',{code});show(d.message);render()}catch(e){show(e.message,true)}}
 function netCard(st){const n=st.netplay,c=st.controller;
@@ -109,8 +110,12 @@ function netCard(st){const n=st.netplay,c=st.controller;
   virtual pad ${c.virtual_ready?'ready':'unavailable'}${c.stale?' - friend silent, pad neutral':''} -
   controller frames sent ${c.frames_sent} / received ${c.frames_received}</p>`:''}
   ${st.netplay_error?`<p class="miss">${esc(st.netplay_error)}</p>`:''}
-  <p>Both load the same Master League in PES 2013, same team: creator is player 1, joiner is player 2.
-  Plug your pad in before creating/joining the room.</p>
+  ${n.sync_epoch?`<p class="ok" style="font-size:22px">${n.sync_in_ms>0?'Sync start in '+(n.sync_in_ms/1000).toFixed(1)+'s - both confirm kick-off at GO':'GO - both confirm kick-off NOW'} (epoch ${n.sync_epoch}${n.sync_acked?', friend acked':', waiting friend ack'})</p>`:''}
+  ${n.state_match?`<p class="mono">Live state check: ${esc(n.state_match)} (seq ${n.state_seq||0} local ${esc(n.state_local||'-')} friend ${esc(n.state_remote||'-')})${n.state_match==='DESYNC'?' - games diverged, restart match from same save':''}</p>`:''}
+  ${c?`<p class="mono">Input alignment: delay applied ${c.delay_applied||0} frames, applied ${c.frames_applied||0}, repeats ${c.align_repeats||0}</p>`:''}
+  <p>Same match checklist: 1) same save loaded both PCs, 2) Exhibition first to prove side select: both pads move to SAME team side (Master League may skip side select - if P2 cursor never appears, that is the blocker, report it), 3) creator presses Sync start, 4) both confirm kick-off at GO, 5) compare score/clock/ball every minute.</p>
+  ${n.connected&&n.role==='creator'?`<button class="btn" onclick="netSync()">Sync start (3s countdown, both PCs)</button>`:''}
+  ${n.connected&&n.role!=='creator'?`<p>Creator presses Sync start. Watch countdown here, confirm kick-off at GO.</p>`:''}
   <button class="btn" onclick="netStop()">Disconnect</button>`;
  return`<h2>Match together - direct connection</h2>
   <p>No streaming, no third-party app: pescoop connects your two games directly.

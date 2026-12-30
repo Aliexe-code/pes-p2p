@@ -16,6 +16,7 @@ import (
 
 	"pescoop/internal/controller"
 	"pescoop/internal/coop"
+	"pescoop/internal/memscan"
 	"pescoop/internal/netplay"
 	"pescoop/internal/version"
 	"pescoop/internal/web"
@@ -49,6 +50,9 @@ Commands:
   inspect                  career files: size, age, hash, header (read-only)
   diff-saves A B           byte ranges that changed between two saves
   funds-scan FILE [MIN MAX] EXPERIMENTAL candidate money values (read-only)
+  memscan snapshot OUT [--process pes2013.exe]  READ-ONLY PES memory snapshot
+  memscan find FILE i32|f32 VALUE               candidate offsets in snapshot
+  memscan narrow BEFORE AFTER i32|f32 OLD NEW   offsets that changed OLD->NEW
 
 Matches together: pescoop itself connects both games directly
 (peer-to-peer UDP, room code, no streaming, no third-party app).
@@ -89,6 +93,8 @@ func Run(args []string, out io.Writer) error {
 		return cmdDiffSaves(cmdArgs, out)
 	case "funds-scan":
 		return cmdFundsScan(cmdArgs, out)
+	case "memscan":
+		return cmdMemscan(cmdArgs, out)
 	case "start", "finish", "lock", "unlock", "status", "backup", "sync-check", "doctor", "inspect":
 		cfg, err := coop.LoadConfig(configPath)
 		if err != nil {
@@ -774,4 +780,90 @@ func controllerTest(padIndex, seconds int, out io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// cmdMemscan: read-only PES memory research (ADR-0002). Never writes
+// to the game; snapshots are files the player can send for analysis.
+func cmdMemscan(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("memscan needs a step. Fix: pescoop memscan snapshot before.bin (in match), change one thing (goal/minute), pescoop memscan snapshot after.bin, then pescoop memscan narrow before.bin after.bin i32 0 1")
+	}
+	switch args[0] {
+	case "snapshot":
+		if len(args) < 2 {
+			return fmt.Errorf("memscan snapshot needs an output file. Fix: pescoop memscan snapshot before.bin")
+		}
+		proc := "pes2013.exe"
+		for i := 2; i+1 < len(args); i++ {
+			if args[i] == "--process" {
+				proc = args[i+1]
+			}
+		}
+		base, data, err := memscan.SnapshotProcess(proc)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(args[1], data, 0o600); err != nil {
+			return fmt.Errorf("cannot write snapshot %s (%v). Fix: pick a folder you can write", args[1], err)
+		}
+		fmt.Fprintf(out, "snapshot %s: %d bytes, module base 0x%x, read-only (game untouched). Change ONE thing in game, snapshot again, then narrow.\n", args[1], len(data), base)
+		return nil
+	case "find":
+		if len(args) != 4 {
+			return fmt.Errorf("memscan find needs FILE TYPE VALUE. Fix: pescoop memscan find before.bin i32 0")
+		}
+		kind, err := memscan.ParseKind(args[2])
+		if err != nil {
+			return err
+		}
+		v, err := strconv.ParseFloat(args[3], 64)
+		if err != nil {
+			return fmt.Errorf("value must be a number. Fix: pescoop memscan find before.bin i32 0")
+		}
+		data, err := os.ReadFile(args[1])
+		if err != nil {
+			return err
+		}
+		offs := memscan.Find(data, kind, v)
+		fmt.Fprintf(out, "%d candidate offset(s) for %s %v (most are coincidence; narrow with a changed snapshot):\n", len(offs), kind, v)
+		for i, o := range offs {
+			if i >= 50 {
+				fmt.Fprintf(out, "  ... and %d more\n", len(offs)-50)
+				break
+			}
+			fmt.Fprintf(out, "  offset %d (0x%x)\n", o, o)
+		}
+		return nil
+	case "narrow":
+		if len(args) != 6 {
+			return fmt.Errorf("memscan narrow needs BEFORE AFTER TYPE OLD NEW. Fix: pescoop memscan narrow before.bin after.bin i32 0 1")
+		}
+		kind, err := memscan.ParseKind(args[3])
+		if err != nil {
+			return err
+		}
+		oldV, e1 := strconv.ParseFloat(args[4], 64)
+		newV, e2 := strconv.ParseFloat(args[5], 64)
+		if e1 != nil || e2 != nil {
+			return fmt.Errorf("old/new must be numbers. Fix: pescoop memscan narrow before.bin after.bin i32 0 1")
+		}
+		before, err := os.ReadFile(args[1])
+		if err != nil {
+			return err
+		}
+		after, err := os.ReadFile(args[2])
+		if err != nil {
+			return err
+		}
+		got := memscan.Narrow(before, after, memscan.Find(before, kind, oldV), kind, oldV, newV)
+		fmt.Fprintf(out, "%d offset(s) changed %v -> %v (%d cells changed total):\n", len(got), oldV, newV, memscan.ChangedCount(before, after))
+		for _, o := range got {
+			fmt.Fprintf(out, "  offset %d (0x%x)  <-- candidate live-state address (module base + offset)\n", o, o)
+		}
+		if len(got) == 0 {
+			fmt.Fprintln(out, "  none. Fix: snapshots must be same match, only the target value changed; try clock i32 seconds or score again after a goal.")
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown memscan step %q. Fix: snapshot, find, or narrow", args[0])
 }

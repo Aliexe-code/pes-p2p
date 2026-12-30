@@ -220,3 +220,28 @@ func TestEngineDrainIsBoundedPerStep(t *testing.T) {
 		t.Fatalf("one step drained %d frames, bound is %d", got, maxDrainPerStep)
 	}
 }
+
+func TestEngineAppliesLockstepDelayBeforeInjection(t *testing.T) {
+	sink := &fakeSink{}
+	remote := make(chan netplay.Frame, 8)
+	e := NewEngine(nil, sink, nil, remote, Options{Player: 1, DelayFrames: 3})
+	now := time.Unix(2000, 0)
+	remote <- netplay.Frame{Seq: 1, Player: 2, Pad: PadState{Buttons: netplay.ButtonA}}
+	for i := 0; i < 3; i++ {
+		e.Step(now.Add(time.Duration(i) * FrameInterval))
+		if len(sink.snapshot()) != 0 {
+			t.Fatalf("injected after %d ticks, want held for 3-frame delay", i+1)
+		}
+	}
+	e.Step(now.Add(3 * FrameInterval))
+	if got := sink.snapshot(); len(got) != 1 || got[0].Buttons != netplay.ButtonA {
+		t.Fatalf("after delay submitted %+v", got)
+	}
+	if st := e.Status(); st.DelayApplied != 3 || st.FramesApplied != 1 {
+		t.Fatalf("status %+v", st)
+	}
+	e.Align()
+	if st := e.Status(); st.FramesApplied != 1 {
+		t.Fatalf("align status %+v", st)
+	}
+}

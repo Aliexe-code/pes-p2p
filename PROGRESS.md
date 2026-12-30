@@ -2,6 +2,11 @@
 
 ## 2026-12-30
 
+- Live sync pivot v0.2.8: creator Sync start epoch+ack, applied
+  delay queue, Align at GO, state checkpoints, memscan read-only.
+  Root causes: delay never applied, no sync epoch, ML side select
+  missing/P2 assignment unproven, determinism unknown.
+
 - NAT both-directions 0 packets (TDD): diagnosis port remap
   27513->54637 + passive creator + connected-socket source-port
   filtering. UPnP/NAT-PMP auto mapping, two-STUN NAT class,

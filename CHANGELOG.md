@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.8 - 2026-12-30
+- Live sync pivot (ADR-0002): connected inputs were two different
+  matches. Creator-authoritative Sync start countdown both PCs,
+  lockstep delay now actually applied before virtual-pad injection
+  (was display-only), frame Align at GO, live state checkpoint
+  exchange (match/DESYNC), read-only `pescoop memscan`
+  snapshot/find/narrow to find score/clock/ball addresses.
+  GUI same-match checklist incl. Exhibition side-select proof.
+
 ## 0.2.7 - 2026-12-30
 - NAT 0-packets fix: creator listening 27513 with STUN public
   port 54637 proved NAT remapping; creator waited passively

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	"pescoop/internal/netplay"
 )
@@ -20,7 +21,7 @@ import (
 func StartBridge(ctx context.Context, peer *netplay.Peer) *Engine {
 	src, srcErr := OpenLocal(-1)
 	sink, sinkErr := OpenVirtual()
-	opts := Options{Player: peer.Player()}
+	opts := Options{Player: peer.Player(), DelayFunc: func() int { return peer.Stats().DelayFrames }}
 	if srcErr != nil {
 		src, opts.SourceError = nil, srcErr.Error()
 	}
@@ -29,5 +30,26 @@ func StartBridge(ctx context.Context, peer *netplay.Peer) *Engine {
 	}
 	e := NewEngine(src, sink, peer.SendFrame, peer.Frames(), opts)
 	go e.Run(ctx)
+	go alignAtSyncEpoch(ctx, peer, e)
 	return e
+}
+
+// alignAtSyncEpoch resets frame numbering on BOTH PCs at the
+// creator-authoritative countdown zero (ADR-0002).
+func alignAtSyncEpoch(ctx context.Context, peer *netplay.Peer, e *Engine) {
+	var doneEpoch uint32
+	t := time.NewTicker(20 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			epoch, start := peer.SyncStartAt()
+			if epoch != 0 && epoch != doneEpoch && !start.IsZero() && !now.Before(start) {
+				doneEpoch = epoch
+				e.Align()
+			}
+		}
+	}
 }
