@@ -2,6 +2,12 @@
 
 ## 2026-12-30
 
+- NAT both-directions 0 packets (TDD): diagnosis port remap
+  27513->54637 + passive creator + connected-socket source-port
+  filtering. UPnP/NAT-PMP auto mapping, two-STUN NAT class,
+  punch-code simultaneous open, port spray, relay mode
+  (`pescoop relay`, PESR- codes), exact diagnostics. VERSION 0.2.7.
+
 - Guest join NetworkError (TDD): create/join async 202 +
   netplay_pending/netplay_error in status, netplay off the
   mutation lock, panic recovery + logs (server stays alive),

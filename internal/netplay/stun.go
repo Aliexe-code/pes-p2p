@@ -61,6 +61,14 @@ type Options struct {
 	// DisableSTUN skips discovery; the room code carries the local
 	// address (same LAN/VPN, or forward UDP 27513).
 	DisableSTUN bool
+	// RelayAddr (host:port of a `pescoop relay`) routes the room
+	// through that relay instead of direct hole punching. Creator
+	// only; the joiner learns it from the PESR- room code.
+	RelayAddr string
+	// DisablePortMap skips UPnP/NAT-PMP automatic router mapping.
+	DisablePortMap bool
+	// PortMapTimeout bounds automatic mapping; 0 = 2.5s.
+	PortMapTimeout time.Duration
 }
 
 // STUNOptions parses a user STUN spec (CLI --stun, GUI field):
@@ -90,13 +98,18 @@ func STUNOptions(spec string) Options {
 // bind, while defaults are skipped there (a public endpoint for a
 // 127.0.0.1 room is meaningless and would slow local tests).
 type resolvedOptions struct {
-	servers  []string
-	timeout  time.Duration
-	explicit bool
+	servers        []string
+	timeout        time.Duration
+	explicit       bool
+	relayAddr      string
+	relay          bool
+	disablePortMap bool
+	portMapTimeout time.Duration
 }
 
 func resolveOptions(opts Options) resolvedOptions {
-	r := resolvedOptions{servers: DefaultSTUNServers, timeout: opts.STUNTimeout}
+	r := resolvedOptions{servers: DefaultSTUNServers, timeout: opts.STUNTimeout,
+		relayAddr: opts.RelayAddr, disablePortMap: opts.DisablePortMap, portMapTimeout: opts.PortMapTimeout}
 	if r.timeout <= 0 {
 		r.timeout = DefaultSTUNTimeout
 	}
@@ -307,4 +320,52 @@ func discoverConnected(conn *net.UDPConn, server *net.UDPAddr, txn [12]byte, att
 		return nil, nil, fmt.Errorf("could not reopen UDP %s after STUN discovery. Fix: close other pescoop copies, then create the room again", local)
 	}
 	return endpoint, listener, discErr
+}
+
+// discoverEndpoints asks up to two STUN servers from the same
+// socket, sequentially, returning every distinct answer. Comparing
+// them classifies the NAT (ClassifyNAT): same endpoint toward both
+// = endpoint-independent; different port = symmetric. The first
+// endpoint is the one for the room code.
+func discoverEndpoints(conn *net.UDPConn, servers []string, timeout time.Duration) ([]*net.UDPAddr, *net.UDPConn, error) {
+	if len(servers) == 0 {
+		return nil, conn, fmt.Errorf("STUN discovery is off")
+	}
+	if timeout <= 0 {
+		timeout = DefaultSTUNTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	var endpoints []*net.UDPAddr
+	var lastErr error
+	tried := 0
+	for _, server := range servers {
+		if tried >= 2 {
+			break
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		// First answer gets half the budget; classification probe
+		// gets whatever remains, never delaying room creation.
+		attempt := remaining
+		if len(endpoints) == 0 && len(servers) > 1 {
+			attempt = remaining / 2
+		}
+		ep, replacement, err := discoverPublicEndpoint(conn, []string{server}, attempt)
+		if replacement == nil {
+			return endpoints, nil, err
+		}
+		conn = replacement
+		tried++
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		endpoints = append(endpoints, ep)
+	}
+	if len(endpoints) == 0 {
+		return nil, conn, lastErr
+	}
+	return endpoints, conn, nil
 }

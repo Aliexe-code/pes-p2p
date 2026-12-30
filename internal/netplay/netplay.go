@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -407,6 +408,9 @@ type Room struct {
 	IP    string
 	Port  int
 	Token uint32
+	// Relay: IP:Port is a pescoop relay, not the friend. Code
+	// prefix PESR- instead of PES-.
+	Relay bool
 }
 
 var roomEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -416,23 +420,28 @@ func EncodeRoomCode(r Room) (string, error) {
 	if ip == nil || r.Port <= 0 || r.Port > 65535 {
 		return "", fmt.Errorf("cannot make a room code for %s:%d. Fix: connect to your home network or VPN first, then create the room again", r.IP, r.Port)
 	}
-	raw := make([]byte, 0, 10)
+	raw := make([]byte, 0, 11)
 	raw = append(raw, ip...)
 	raw = binary.BigEndian.AppendUint16(raw, uint16(r.Port))
 	raw = binary.BigEndian.AppendUint32(raw, r.Token)
+	if r.Relay {
+		raw = append(raw, 1)
+		return "PESR-" + roomEncoding.EncodeToString(raw), nil
+	}
 	return "PES-" + roomEncoding.EncodeToString(raw), nil
 }
 
 func DecodeRoomCode(code string) (Room, error) {
 	bad := fmt.Errorf("that room code does not look right. Fix: copy the whole code your friend sent, including PES-, with no spaces")
 	s := strings.ToUpper(strings.TrimSpace(code))
-	s = strings.TrimPrefix(s, "PES-")
+	relay := strings.HasPrefix(s, "PESR-")
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "PESR-"), "PES-")
 	raw, err := roomEncoding.DecodeString(s)
-	if err != nil || len(raw) != 10 {
+	if err != nil || (len(raw) != 10 && len(raw) != 11) {
 		return Room{}, bad
 	}
 	room := Room{IP: net.IP(raw[:4]).String(), Port: int(binary.BigEndian.Uint16(raw[4:6])),
-		Token: binary.BigEndian.Uint32(raw[6:10])}
+		Token: binary.BigEndian.Uint32(raw[6:10]), Relay: relay || (len(raw) == 11 && raw[10] == 1)}
 	ip := net.ParseIP(room.IP)
 	if room.Port == 0 || room.Token == 0 || ip.IsUnspecified() || ip.IsMulticast() || room.IP == "255.255.255.255" {
 		return Room{}, bad
@@ -488,7 +497,15 @@ type Stats struct {
 	WaitingSeconds int    `json:"waiting_seconds"`
 	HellosSent     uint64 `json:"hellos_sent"`
 	PacketsIn      uint64 `json:"packets_in"`
-	Message        string `json:"message"`
+	// NAT diagnostics, exact: what STUN saw, NAT class, whether
+	// the router mapped the port automatically, relay or direct.
+	NATType     string `json:"nat_type,omitempty"`
+	PortMap     string `json:"port_map,omitempty"`
+	Relay       bool   `json:"relay,omitempty"`
+	PunchCode   string `json:"punch_code,omitempty"`
+	Sprayed     uint64 `json:"sprayed,omitempty"`
+	FirewallFix string `json:"firewall_fix,omitempty"`
+	Message     string `json:"message"`
 }
 
 // Peer is one end of the P2P connection. Goroutines: one receive
@@ -518,6 +535,13 @@ type Peer struct {
 	recent         []Frame // redundancy ring, newest last
 	publicEndpoint string  // STUN result in the room code, if any
 	endpointNote   string  // friendly creator message about the code
+	natType        string
+	portMapNote    string
+	portMap        *PortMapResult
+	relay          bool
+	punchCode      string // joiner: send back so creator can punch too
+	sprayed        uint64
+	roomIP         string // joiner: creator IP (any source port ok)
 	dscpOK         atomic.Bool
 
 	jitter *JitterBuffer
@@ -553,16 +577,25 @@ func Join(ctx context.Context, code, name string) (*Peer, error) {
 	return JoinWithOptions(ctx, code, name, Options{})
 }
 
-// JoinWithOptions is Join with options (STUN is creator-side; the
-// joiner's own NAT mapping is created by its hello traffic and the
-// creator learns its observed address from those packets).
+// JoinWithOptions is Join with options. The joiner uses an
+// UNCONNECTED socket: a connected UDP socket silently drops
+// replies whose source port differs from the room code, which is
+// exactly what a symmetric-NAT creator produces (listening 27513,
+// public mapping e.g. 54637, next mapping different again). Here
+// any source port from the creator's IP with the room token is
+// accepted. The joiner also STUN-discovers its own endpoint and
+// exposes PunchCode: sent back to the creator, it lets the
+// creator send first too (simultaneous open) instead of waiting
+// passively behind its NAT filter — the 0-packets-both-ways fix.
 func JoinWithOptions(ctx context.Context, code, name string, opts Options) (*Peer, error) {
 	room, err := DecodeRoomCode(code)
 	if err != nil {
 		return nil, err
 	}
 	remote := &net.UDPAddr{IP: net.ParseIP(room.IP), Port: room.Port}
-	p, err := listen(ctx, ":0", name, "joiner", 2, room.Token, remote, resolveOptions(opts))
+	ro := resolveOptions(opts)
+	ro.relay = room.Relay
+	p, err := listen(ctx, ":0", name, "joiner", 2, room.Token, remote, ro)
 	if err != nil {
 		return nil, err
 	}
@@ -571,11 +604,11 @@ func JoinWithOptions(ctx context.Context, code, name string, opts Options) (*Pee
 		p.Close()
 		return nil, fmt.Errorf("could not reach your friend at %s. Fix: check they created the room, Windows Firewall allows pescoop, and you are on the same LAN/VPN or the UDP port %d is forwarded", remote, room.Port)
 	}
-	// Early hello burst (50/100/200ms) on top of the 250ms
-	// retransmit: more chances for both NAT filters to open in
-	// the first second, when the creator's replies start coming.
+	// Early hello burst + port spray: if the creator is behind
+	// symmetric NAT with sequential allocation, its mapping toward
+	// us is near the STUN port in the code, not equal to it.
 	go func() {
-		for _, d := range []time.Duration{50, 100, 200} {
+		for _, d := range []time.Duration{50, 100, 200, 500, 1000, 2000, 4000} {
 			select {
 			case <-ctx.Done():
 				return
@@ -588,9 +621,79 @@ func JoinWithOptions(ctx context.Context, code, name string, opts Options) (*Pee
 				return
 			}
 			_ = p.send(Packet{Kind: KindHello, Name: name})
+			if !room.Relay {
+				p.sprayHellos(room.IP, room.Port)
+			}
 		}
 	}()
 	return p, nil
+}
+
+// PunchCode is the joiner's own endpoint code to send back to the
+// creator, so the creator can punch toward the joiner too.
+func (p *Peer) PunchCode() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.punchCode
+}
+
+// PunchTo is the creator half of simultaneous open: paste the
+// joiner's punch code and both sides send hellos at each other at
+// once, opening both NAT filters. Also sprays predicted ports for
+// sequential symmetric allocation.
+func (p *Peer) PunchTo(code string) error {
+	room, err := DecodeRoomCode(code)
+	if err != nil {
+		return fmt.Errorf("that punch code does not look right. Fix: ask your friend to copy the punch code shown after they join, whole, with no spaces")
+	}
+	if room.Token != p.token {
+		return fmt.Errorf("that punch code is for a different room. Fix: your friend must join THIS room first, then send the punch code shown on their screen")
+	}
+	remote := &net.UDPAddr{IP: net.ParseIP(room.IP), Port: room.Port}
+	p.mu.Lock()
+	p.remote = remote
+	p.roomIP = room.IP
+	p.mu.Unlock()
+	_ = p.send(Packet{Kind: KindHello, Name: p.name})
+	p.sprayHellos(room.IP, room.Port)
+	return nil
+}
+
+// sprayHellos sends hello to predicted ports around base on ip.
+// Bounded (<=49 packets), hello-only, token-carrying: the other
+// side accepts the one that lands on its NAT mapping and replies,
+// which also teaches us its real source port.
+func (p *Peer) sprayHellos(ip string, base int) {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.IsLoopback() {
+		return
+	}
+	p.mu.Lock()
+	connected := p.connectedLocked()
+	p.mu.Unlock()
+	if connected {
+		return
+	}
+	raw, err := EncodePacket(Packet{Kind: KindHello, Token: p.token, Player: p.player, Name: p.name, SentAt: time.Now()})
+	if err != nil {
+		return
+	}
+	p.connMu.Lock()
+	conn := p.conn
+	p.connMu.Unlock()
+	sent := uint64(0)
+	for _, port := range PredictedPorts(base, 1) {
+		if port == base {
+			continue // main hello already goes there
+		}
+		if _, err := conn.WriteToUDP(raw, &net.UDPAddr{IP: parsed, Port: port}); err == nil {
+			sent++
+		}
+	}
+	p.mu.Lock()
+	p.sprayed += sent
+	p.hellosSent += sent
+	p.mu.Unlock()
 }
 
 // tuneSocket applies the low-latency socket settings: small queues
@@ -607,60 +710,123 @@ func listen(ctx context.Context, addr, name, role string, player uint8, token ui
 	if err != nil {
 		return nil, fmt.Errorf("bad listen address %q. Fix: use a port like :%d", addr, DefaultPort)
 	}
-	var conn *net.UDPConn
-	if remote != nil {
-		// Joiner: connected UDP socket to the room creator.
-		conn, err = net.DialUDP("udp4", nil, remote)
-	} else {
-		conn, err = net.ListenUDP("udp4", udpAddr)
-	}
+	// Always unconnected: connected UDP drops packets from any
+	// other source port, fatal with symmetric NAT (see Join).
+	conn, err := net.ListenUDP("udp4", udpAddr)
 	if err != nil {
 		return nil, fmt.Errorf("could not open UDP %s (%v). Fix: close other pescoop copies, or allow pescoop in Windows Firewall, then try again", addr, err)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	p := &Peer{conn: conn, token: token, player: player, role: role, name: name,
 		remote: remote, jitter: NewJitterBuffer(256), frames: make(chan Frame, 256), cancel: cancel,
-		startedAt: time.Now()}
-	p.dscpOK.Store(tuneSocket(conn))
+		startedAt: time.Now(), relay: opts.relay || opts.relayAddr != ""}
 	if remote != nil {
-		p.dial = conn
+		p.roomIP = remote.IP.String()
 	}
-	if role == "creator" {
-		local := conn.LocalAddr().(*net.UDPAddr)
+	p.dscpOK.Store(tuneSocket(conn))
+	local := conn.LocalAddr().(*net.UDPAddr)
+	skipSTUN := (local.IP.IsLoopback() || (remote != nil && (remote.IP.IsLoopback() || remote.IP.IsPrivate()))) && !opts.explicit
+	if role == "creator" && opts.relayAddr != "" {
+		// Relay room: code carries the relay, both sides dial out.
+		relayAddr, err := net.ResolveUDPAddr("udp4", opts.relayAddr)
+		if err != nil || relayAddr.IP == nil {
+			cancel()
+			conn.Close()
+			return nil, fmt.Errorf("bad relay address %q. Fix: use host:port of a running `pescoop relay`, e.g. 203.0.113.9:%d", opts.relayAddr, DefaultRelayPort)
+		}
+		ip := relayAddr.IP.To4()
+		if ip == nil {
+			ips, lerr := net.LookupIP(relayAddr.IP.String())
+			if lerr != nil || len(ips) == 0 {
+				cancel()
+				conn.Close()
+				return nil, fmt.Errorf("could not resolve relay %q. Fix: check the relay host name/IP and that `pescoop relay` is running there", opts.relayAddr)
+			}
+			ip = ips[0].To4()
+		}
+		p.remote = &net.UDPAddr{IP: ip, Port: relayAddr.Port}
+		p.roomIP = ip.String()
+		code, err := EncodeRoomCode(Room{IP: ip.String(), Port: relayAddr.Port, Token: token, Relay: true})
+		if err != nil {
+			cancel()
+			conn.Close()
+			return nil, err
+		}
+		p.code = code
+		p.natType = "relay room (direct NAT bypassed)"
+		p.endpointNote = fmt.Sprintf("Room created via relay %s. Send your friend the code; both of you connect out to the relay, so NAT/CGNAT cannot block it. Extra hop adds some ping.", p.remote)
+		_ = p.send(Packet{Kind: KindHello, Name: name})
+	} else if role == "creator" {
 		ip, port := local.IP.String(), local.Port
 		if ip == "0.0.0.0" || ip == "::" {
 			ip = LocalIPv4()
 		}
-		// STUN on this very socket, before the receive loop starts
-		// (it would swallow the response): the discovered mapping
-		// is the one the joiner's hellos must hit. Skipped only
-		// for an unconfigured loopback room, where a public
-		// endpoint is meaningless.
-		skipSTUN := local.IP.IsLoopback() && !opts.explicit
+		// Automatic router mapping (UPnP/NAT-PMP) concurrently
+		// with STUN: a mapping forwards external UDP straight to
+		// this PC, immune to symmetric mapping/filtering.
+		type mapOutcome struct {
+			res *PortMapResult
+			err error
+		}
+		mapCh := make(chan mapOutcome, 1)
+		if !opts.disablePortMap && !local.IP.IsLoopback() {
+			go func() {
+				res, err := MapUDPPort(ctx, local.Port, opts.portMapTimeout)
+				mapCh <- mapOutcome{res, err}
+			}()
+		} else {
+			mapCh <- mapOutcome{nil, fmt.Errorf("automatic port mapping off")}
+		}
+		var endpoints []*net.UDPAddr
 		switch {
 		case len(opts.servers) > 0 && !skipSTUN:
-			endpoint, replacement, err := discoverPublicEndpoint(conn, opts.servers, opts.timeout)
+			eps, replacement, err := discoverEndpoints(conn, opts.servers, opts.timeout)
 			if replacement == nil {
 				cancel()
 				return nil, err
 			}
 			if replacement != conn {
-				// EPERM fallback reopened the listener on the
-				// same local address; use that socket.
 				conn, p.conn = replacement, replacement
 				p.dscpOK.Store(tuneSocket(conn))
-				// Replacement keeps the same local address, so
-				// ip/port above stay valid for the room code.
 			}
-			if err == nil {
-				ip, port = endpoint.IP.String(), endpoint.Port
-				p.publicEndpoint = endpoint.String()
-				p.endpointNote = fmt.Sprintf("Room created. The code carries your public address %s (found via STUN), so your friend can join across the internet — send them the code.", p.publicEndpoint)
+			if err == nil && len(eps) > 0 {
+				endpoints = eps
+				ip, port = eps[0].IP.String(), eps[0].Port
+				p.publicEndpoint = eps[0].String()
+			}
+		}
+		p.natType = ClassifyNAT(endpoints)
+		mapped := <-mapCh
+		switch {
+		case mapped.res != nil && mapped.res.ExternalIP != "" && len(endpoints) > 0 && mapped.res.ExternalIP != endpoints[0].IP.String():
+			// Router WAN IP != public IP: another NAT (CGNAT or
+			// double NAT) sits upstream; mapping alone won't be
+			// reachable from the internet.
+			p.portMap = mapped.res
+			p.portMapNote = fmt.Sprintf("%s mapped UDP %d on your router, but router WAN IP %s differs from public IP %s: CGNAT/double NAT upstream, so the mapping is not reachable from the internet. Relay is the fix.", mapped.res.Method, mapped.res.ExternalPort, mapped.res.ExternalIP, endpoints[0].IP)
+			p.endpointNote = fmt.Sprintf("Room created. Public address %s via STUN. NAT: %s. %s Send your friend the code; if 0 packets arrive, use a relay room.", p.publicEndpoint, p.natType, p.portMapNote)
+		case mapped.res != nil:
+			p.portMap = mapped.res
+			extIP := mapped.res.ExternalIP
+			if extIP == "" && len(endpoints) > 0 {
+				extIP = endpoints[0].IP.String()
+			}
+			if extIP != "" {
+				ip, port = extIP, mapped.res.ExternalPort
+			}
+			p.portMapNote = fmt.Sprintf("%s automatically mapped UDP %d on your router to this PC (no manual forwarding).", mapped.res.Method, mapped.res.ExternalPort)
+			p.endpointNote = fmt.Sprintf("Room created. %s Code carries %s:%d. NAT: %s. Send your friend the code.", p.portMapNote, ip, port, p.natType)
+		default:
+			p.portMapNote = mapped.err.Error()
+			if len(endpoints) > 0 {
+				remap := ""
+				if endpoints[0].Port != local.Port {
+					remap = fmt.Sprintf(" Note: you listen on UDP %d but NAT remapped your public port to %d, so your NAT filter may only accept replies from the STUN server until you send to your friend first (punch code) or the router maps the port.", local.Port, endpoints[0].Port)
+				}
+				p.endpointNote = fmt.Sprintf("Room created. Code carries your public address %s (STUN). NAT: %s.%s Automatic router mapping did not succeed, so if 0 packets arrive: friend sends you their punch code and you paste it below, enable UPnP on the router, forward UDP %d, or use a relay room. Send your friend the code.", p.publicEndpoint, p.natType, remap, DefaultPort)
 			} else {
-				p.endpointNote = fmt.Sprintf("Room created, but your public address could not be discovered (STUN did not answer), so the code carries your local address %s:%d. That works on the same LAN/VPN; across the internet, forward UDP %d to this PC, then create the room again. Send your friend the code.", ip, port, DefaultPort)
+				p.endpointNote = fmt.Sprintf("Room created, but your public address could not be discovered (STUN did not answer), so the code carries your local address %s:%d. That works on the same LAN/VPN; across the internet enable UPnP, forward UDP %d to this PC, or use a relay room, then create the room again. Send your friend the code.", ip, port, DefaultPort)
 			}
-		case len(opts.servers) == 0 && opts.explicit:
-			p.endpointNote = fmt.Sprintf("Room created with STUN off, so the code carries your local address %s:%d. That works on the same LAN/VPN; across the internet, forward UDP %d to this PC. Send your friend the code.", ip, port, DefaultPort)
 		}
 		code, err := EncodeRoomCode(Room{IP: ip, Port: port, Token: token})
 		if err != nil {
@@ -669,6 +835,45 @@ func listen(ctx context.Context, addr, name, role string, player uint8, token ui
 			return nil, err
 		}
 		p.code = code
+	} else if !p.relay && len(opts.servers) > 0 && !skipSTUN {
+		// Joiner: discover own endpoint for the punch code, from
+		// the same socket hellos will leave on.
+		probe := opts.timeout
+		if probe > 800*time.Millisecond {
+			probe = 800 * time.Millisecond // punch code must not delay joining
+		}
+		eps, replacement, err := discoverEndpoints(conn, opts.servers, probe)
+		if replacement == nil {
+			cancel()
+			return nil, err
+		}
+		if replacement != conn {
+			conn, p.conn = replacement, replacement
+			p.dscpOK.Store(tuneSocket(conn))
+		}
+		if err == nil && len(eps) > 0 {
+			p.publicEndpoint = eps[0].String()
+			p.natType = ClassifyNAT(eps)
+			if code, err := EncodeRoomCode(Room{IP: eps[0].IP.String(), Port: eps[0].Port, Token: token}); err == nil {
+				p.punchCode = code
+			}
+		} else {
+			p.natType = ClassifyNAT(nil)
+		}
+	}
+	if role == "joiner" && !p.relay && p.punchCode == "" {
+		// LAN/loopback or STUN failed: local endpoint still lets
+		// the creator punch back on the same network.
+		ip := local.IP.String()
+		if local.IP.IsUnspecified() {
+			ip = LocalIPv4()
+		}
+		if code, err := EncodeRoomCode(Room{IP: ip, Port: local.Port, Token: token}); err == nil {
+			p.punchCode = code
+		}
+		if p.natType == "" {
+			p.natType = ClassifyNAT(nil)
+		}
 	}
 	p.wg.Add(2)
 	go p.recvLoop(cctx)
@@ -691,6 +896,7 @@ func (p *Peer) Close() {
 		p.conn.Close()
 		p.connMu.Unlock()
 		p.wg.Wait()
+		p.portMap.Release()
 	})
 }
 
@@ -722,11 +928,47 @@ func (p *Peer) send(pkt Packet) error {
 		_, err = dial.Write(raw)
 	} else {
 		_, err = conn.WriteToUDP(raw, remote)
+		if err != nil && (errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES)) {
+			// Some sandboxes/firewalls refuse unconnected sendto
+			// but allow connected UDP. Fall back to a connected
+			// socket from the SAME local address (same NAT
+			// mapping). Real Windows takes the unconnected path
+			// above, which accepts any source port.
+			err = p.switchToConnected(remote, raw)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("sending to your friend failed (%v). Fix: check the network/VPN is still up", err)
 	}
 	return nil
+}
+
+// switchToConnected replaces the listener with a connected socket
+// to remote from the same local address and retries the packet.
+func (p *Peer) switchToConnected(remote *net.UDPAddr, raw []byte) error {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.dial != nil {
+		_, err := p.dial.Write(raw)
+		return err
+	}
+	local, ok := p.conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return fmt.Errorf("room socket has no local address")
+	}
+	p.conn.Close()
+	d, err := net.DialUDP("udp4", local, remote)
+	if err != nil {
+		if c, lerr := net.ListenUDP("udp4", local); lerr == nil {
+			p.dscpOK.Store(tuneSocket(c))
+			p.conn = c
+		}
+		return err
+	}
+	p.dscpOK.Store(tuneSocket(d))
+	p.conn, p.dial = d, d
+	_, err = d.Write(raw)
+	return err
 }
 
 // SendFrame queues one local input and sends it with the previous
@@ -817,13 +1059,22 @@ func (p *Peer) recvLoop(ctx context.Context) {
 		// when the current peer has gone stale.
 		p.mu.Lock()
 		known := p.remote != nil && p.remote.String() == addr.String()
+		sameIP := p.roomIP != "" && addr.IP.String() == p.roomIP
 		stale := p.lastSeen.IsZero() || time.Since(p.lastSeen) > 5*time.Second
+		connected := p.connectedLocked()
 		p.mu.Unlock()
 		if !known {
-			if pkt.Kind != KindHello || (p.role == "creator" && !stale && p.dial != nil) {
+			// Accept hello from the friend's IP on ANY port:
+			// symmetric NAT means their source port is not the
+			// one in any code. Token already validated above.
+			// While connected, only stale re-migration may move
+			// the endpoint, so a stray packet cannot hijack.
+			if pkt.Kind != KindHello || (connected && !stale) {
 				continue
 			}
-			p.remigrate(addr)
+			if p.roomIP != "" && !sameIP && !stale {
+				continue
+			}
 		}
 		p.mu.Lock()
 		p.remote = addr
@@ -901,42 +1152,17 @@ func (p *Peer) pingLoop(ctx context.Context) {
 			p.mu.Lock()
 			connected := p.connectedLocked()
 			p.mu.Unlock()
-			if p.role == "joiner" && !connected {
+			if !connected {
+				// Both sides send first: creator hello toward a
+				// known/punched friend endpoint opens the creator
+				// NAT filter; joiner hello does the same. Passive
+				// waiting is the 0-packets failure.
 				_ = p.send(Packet{Kind: KindHello, Name: p.name})
 			} else {
 				_ = p.Ping(ctx)
 			}
 		}
 	}
-}
-
-// migrate turns the creator's listening socket into a connected
-// socket to the friend, keeping the same local address so the
-// friend's connected socket accepts our packets. One room, one peer.
-func (p *Peer) remigrate(addr *net.UDPAddr) {
-	p.connMu.Lock()
-	defer p.connMu.Unlock()
-	if p.dial != nil && p.dial.RemoteAddr() != nil && p.dial.RemoteAddr().String() == addr.String() {
-		return
-	}
-	local, ok := p.conn.LocalAddr().(*net.UDPAddr)
-	if !ok {
-		return
-	}
-	p.conn.Close()
-	d, err := net.DialUDP("udp4", local, addr)
-	if err != nil {
-		// Reopen a listener so the room survives.
-		if c, lerr := net.ListenUDP("udp4", local); lerr == nil {
-			p.dscpOK.Store(tuneSocket(c))
-			p.conn = c
-		}
-		return
-	}
-	// Same local address = same NAT mapping the STUN discovery
-	// and the joiner's hellos used; retune the new socket.
-	p.dscpOK.Store(tuneSocket(d))
-	p.conn, p.dial = d, d
 }
 
 func (p *Peer) Stats() Stats {
@@ -953,7 +1179,10 @@ func (p *Peer) Stats() Stats {
 		FramesIn:       p.framesIn, FramesOut: p.framesOu, JitterDepth: p.jitter.Depth(),
 		Duplicates: p.jitter.Duplicates(), Repeats: p.jitter.Repeats(),
 		WaitingSeconds: int(time.Since(p.startedAt).Seconds()),
-		HellosSent:     p.hellosSent, PacketsIn: p.packetsIn}
+		HellosSent:     p.hellosSent, PacketsIn: p.packetsIn,
+		NATType: p.natType, PortMap: p.portMapNote, Relay: p.relay,
+		PunchCode: p.punchCode, Sprayed: p.sprayed,
+		FirewallFix: FirewallFix()}
 	if p.remote != nil {
 		st.PeerAddr = p.remote.String()
 	}
@@ -962,15 +1191,27 @@ func (p *Peer) Stats() Stats {
 		st.Message = fmt.Sprintf("Connected to %s. Ping %.1f ms, jitter %.1f ms, lockstep delay %d frames.", st.PeerName, st.PingMS, st.JitterMS, st.DelayFrames)
 	case connected:
 		st.Message = fmt.Sprintf("Connected. Ping %.1f ms, jitter %.1f ms, lockstep delay %d frames.", st.PingMS, st.JitterMS, st.DelayFrames)
+	case p.role == "creator" && p.relay:
+		st.Message = fmt.Sprintf("%s Waiting %ds, %d packet(s) received via relay. If this stays 0 after your friend joins: relay is not reachable from one side (check relay running, UDP port allowed/forwarded there, newest PESR- code).", p.endpointNote, st.WaitingSeconds, st.PacketsIn)
 	case p.role == "creator" && p.endpointNote != "":
-		st.Message = fmt.Sprintf("%s Waiting %ds, %d packet(s) received so far. If your friend joined and this stays: allow pescoop.exe through Windows Firewall on BOTH PCs (UDP), keep this room open, and if it still fails swap who creates the room, or forward UDP %d on the creator's router.", p.endpointNote, st.WaitingSeconds, st.PacketsIn, DefaultPort)
+		st.Message = fmt.Sprintf("%s Waiting %ds, %d packet(s) received so far. If your friend joined and this stays at 0: their hellos are not reaching you (NAT filter/firewall). Exact next steps: 1) allow pescoop.exe in Windows Firewall on BOTH PCs, 2) ask your friend for the punch code on their screen and paste it below so you send first too, 3) enable UPnP on your router and recreate the room, 4) forward UDP %d, or 5) recreate as a relay room.", p.endpointNote, st.WaitingSeconds, st.PacketsIn, DefaultPort)
 	case p.role == "creator":
 		st.Message = fmt.Sprintf("Room created. Send the code to your friend and wait for them to join. Waiting %ds, %d packet(s) received.", st.WaitingSeconds, st.PacketsIn)
 	default:
 		target := st.PeerAddr
-		st.Message = fmt.Sprintf("Joining %s: sent %d hello(s) in %ds, received %d packet(s) back. Both sides must send to punch through NAT, so keep your friend's room open. If this stays over 30s: 1) check the code is the newest one, 2) allow pescoop.exe in Windows Firewall on BOTH PCs, 3) swap who creates the room (the other NAT may punch through), 4) creator forwards UDP %d on their router; symmetric NAT/CGNAT on the creator side needs that forward (relay support is future work).", target, st.HellosSent, st.WaitingSeconds, st.PacketsIn, DefaultPort)
+		punch := ""
+		if st.PunchCode != "" {
+			punch = fmt.Sprintf(" Send your friend this punch code so they can punch toward you too (simultaneous open): %s.", st.PunchCode)
+		}
+		st.Message = fmt.Sprintf("Joining %s: sent %d hello(s) in %ds, received %d packet(s) back. Your NAT: %s.%s If this stays over 30s: 1) newest code, 2) allow pescoop.exe in Windows Firewall on BOTH PCs, 3) creator pastes your punch code or swap who creates the room, 4) creator enables UPnP or forwards UDP %d, 5) use a relay room (pescoop relay on a reachable PC/VPS, creator enters its address).", target, st.HellosSent, st.WaitingSeconds, st.PacketsIn, st.NATType, punch, DefaultPort)
 	}
 	return st
+}
+
+// FirewallFix is the exact Windows command that allows pescoop
+// UDP through Windows Firewall (run in admin PowerShell/CMD).
+func FirewallFix() string {
+	return fmt.Sprintf("netsh advfirewall firewall add rule name=\"pescoop UDP %d\" dir=in action=allow protocol=UDP localport=%d", DefaultPort, DefaultPort)
 }
 
 // CheckpointChain hashes inputs in order; both PCs must produce the

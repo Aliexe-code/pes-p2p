@@ -46,7 +46,7 @@ type Server struct {
 	// Seams for tests: room setup can block on STUN/NAT/driver
 	// IOCTLs, so handlers run these in a background goroutine.
 	joinRoom    func(code, name string) (*netplay.Peer, error)
-	createRoom  func(port int, stun, name string) (*netplay.Peer, error)
+	createRoom  func(port int, stun, relay, name string) (*netplay.Peer, error)
 	startBridge func(ctx context.Context, peer *netplay.Peer) *controller.Engine
 }
 
@@ -60,8 +60,10 @@ func New(configPath string) *Server {
 		joinRoom: func(code, name string) (*netplay.Peer, error) {
 			return netplay.Join(context.Background(), code, name)
 		},
-		createRoom: func(port int, stun, name string) (*netplay.Peer, error) {
-			return netplay.CreateWithOptions(context.Background(), fmt.Sprintf(":%d", port), name, netplay.STUNOptions(stun))
+		createRoom: func(port int, stun, relay, name string) (*netplay.Peer, error) {
+			opts := netplay.STUNOptions(stun)
+			opts.RelayAddr = relay
+			return netplay.CreateWithOptions(context.Background(), fmt.Sprintf(":%d", port), name, opts)
 		},
 		startBridge: controller.StartBridge,
 	}
@@ -126,6 +128,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/netplay/create", s.guardNet(s.netplayCreate))
 	mux.HandleFunc("POST /api/netplay/join", s.guardNet(s.netplayJoin))
 	mux.HandleFunc("POST /api/netplay/stop", s.guardNet(s.netplayStop))
+	mux.HandleFunc("POST /api/netplay/punch", s.guardNet(s.netplayPunch))
 	return s.recoverWrap(s.hostGuard(mux))
 }
 
@@ -498,8 +501,9 @@ func (s *Server) session(start bool) http.HandlerFunc {
 // and logged instead of killing the dashboard.
 func (s *Server) netplayCreate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Port int    `json:"port"`
-		STUN string `json:"stun"` // "", "off", or host:port list
+		Port  int    `json:"port"`
+		STUN  string `json:"stun"`  // "", "off", or host:port list
+		Relay string `json:"relay"` // optional pescoop relay host:port
 	}
 	json.NewDecoder(r.Body).Decode(&in)
 	port := in.Port
@@ -512,7 +516,7 @@ func (s *Server) netplayCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("pescoop: creating room (port %d) for %s", port, name)
 	s.startRoomAsync("create", fmt.Sprintf("UDP port %d on this PC", port), func() (*netplay.Peer, error) {
-		return s.createRoom(port, in.STUN, name)
+		return s.createRoom(port, in.STUN, in.Relay, name)
 	})
 	writeJSON(w, 202, map[string]string{"message": "Creating room... this page updates by itself; the room code appears here in a few seconds."})
 }
@@ -652,6 +656,31 @@ func stopRoom(peer *netplay.Peer, engine *controller.Engine, cancel context.Canc
 	if peer != nil {
 		peer.Close()
 	}
+}
+
+// netplayPunch: creator pastes joiner's punch code (simultaneous
+// open) when hellos get 0 packets through NAT filtering.
+func (s *Server) netplayPunch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Code) == "" {
+		writeJSON(w, 400, map[string]string{"error": "Paste the punch code from your friend's screen (it starts with PES-)."})
+		return
+	}
+	s.netMu.Lock()
+	peer := s.peer
+	s.netMu.Unlock()
+	if peer == nil {
+		writeJSON(w, 409, map[string]string{"error": "Error [PUNCH_NO_ROOM] step=punch target=friend punch code. Problem: no room is open on this PC. Exact fix: create the room first, friend joins, then paste their punch code here."})
+		return
+	}
+	if err := peer.PunchTo(in.Code); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "Error [PUNCH_BAD_CODE] step=punch target=friend punch code. Problem: " + err.Error()})
+		return
+	}
+	log.Printf("pescoop: punching toward friend endpoint from punch code")
+	writeJSON(w, 200, map[string]string{"message": "Punching toward your friend now (simultaneous open + predicted ports). Watch packets received; both keep rooms open."})
 }
 
 func (s *Server) netplayStop(w http.ResponseWriter, r *http.Request) {

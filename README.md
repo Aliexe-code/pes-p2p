@@ -83,8 +83,11 @@ This is early, and I want to be straight about what works:
   both get identical inputs? We haven't proven that yet. If a
   match drifts apart, the app detects it and we restart the match.
   The two-PC test decides how far this design goes.
-- Some routers and ISPs (symmetric NAT / CGNAT) may still need a
-  forwarded UDP port, 27513, on the room creator's side.
+- NAT: creating a room now tries automatic router mapping
+  (UPnP/NAT-PMP), and if packets stay 0 the joiner sends the
+  creator a punch code so both sides punch at once. If both ISPs
+  block that (CGNAT), `pescoop relay` on a reachable PC/VPS is
+  the fallback. See `docs/nat-relay.md`.
 - No voice chat in the app. We just use a normal call.
 
 ## Development

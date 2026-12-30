@@ -41,7 +41,9 @@ Commands:
   netplay create [--port N] [--stun off|host:port,...] [--no-controller]
                                            create a direct P2P room, print code
   netplay join CODE [--seconds N] [--no-controller]
-                                           join your friend's room
+                                           join your friend's room (prints punch code)
+  relay [--port N] [--seconds N]          run UDP relay for NAT-blocked rooms
+                                           (on a reachable PC/VPS)
   controller status [--pad-index N]        check local pad + virtual pad (ViGEmBus)
   controller test [--seconds N]            mirror your pad onto the virtual pad
   inspect                  career files: size, age, hash, header (read-only)
@@ -79,6 +81,8 @@ func Run(args []string, out io.Writer) error {
 		return cmdSetup(configPath, cmdArgs, out)
 	case "netplay":
 		return cmdNetplay(configPath, cmdArgs, out)
+	case "relay":
+		return cmdRelay(cmdArgs, out)
 	case "controller":
 		return cmdController(cmdArgs, out)
 	case "diff-saves":
@@ -525,15 +529,26 @@ func cmdNetplay(configPath string, args []string, out io.Writer) error {
 		bind := fs.String("bind", "", "bind address IP (default all; use 127.0.0.1 for local test)")
 		seconds := fs.Int("seconds", 0, "stop after N seconds (0 = until Ctrl+C)")
 		stun := fs.String("stun", "", "STUN servers for public-address discovery: off, or comma-separated host:port list (default public servers; env PESCOOP_STUN_SERVERS)")
+		relay := fs.String("relay", "", "relay host:port (pescoop relay) for NAT-blocked rooms")
+		punch := fs.String("punch", "", "friend punch code (simultaneous open)")
 		noController := fs.Bool("no-controller", false, "connection test only: no pad reading or virtual pad")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		peer, err := netplay.CreateWithOptions(ctx, fmt.Sprintf("%s:%d", *bind, *port), name, netplay.STUNOptions(*stun))
+		opts := netplay.STUNOptions(*stun)
+		opts.RelayAddr = *relay
+		peer, err := netplay.CreateWithOptions(ctx, fmt.Sprintf("%s:%d", *bind, *port), name, opts)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Room created. Send your friend this code:\n%s\n", peer.RoomCode())
+		fmt.Fprintf(out, "Room created. Send your friend this code:\n%s\n%s\n", peer.RoomCode(), peer.Stats().Message)
+		if *punch != "" {
+			if err := peer.PunchTo(*punch); err != nil {
+				peer.Close()
+				return err
+			}
+			fmt.Fprintln(out, "Punching toward your friend (simultaneous open).")
+		}
 		return netplaySession(peer, *seconds, *noController, out)
 	case "join":
 		if len(rest) == 0 {
@@ -552,6 +567,9 @@ func cmdNetplay(configPath string, args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintln(out, "Joining room…")
+		if pc := peer.PunchCode(); pc != "" {
+			fmt.Fprintf(out, "Your punch code (send to creator if packets stay 0):\n%s\n", pc)
+		}
 		return netplaySession(peer, *seconds, *noController, out)
 	}
 	return fmt.Errorf("unknown netplay command %q. Fix: pescoop netplay create, or pescoop netplay join PES-CODE", args[0])
@@ -619,6 +637,44 @@ func netplayLoop(ctx context.Context, peer *netplay.Peer, engine *controller.Eng
 					cs.LocalConnected, cs.LocalIndex, cs.VirtualReady, cs.FramesSent, cs.FramesReceived, cs.Message)
 			}
 			return nil
+		}
+	}
+}
+
+// cmdRelay runs the UDP relay fallback on a reachable host.
+func cmdRelay(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	port := fs.Int("port", netplay.DefaultRelayPort, "UDP port")
+	seconds := fs.Int("seconds", 0, "stop after N seconds (0 = until Ctrl+C)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	relay, err := netplay.StartRelay(ctx, fmt.Sprintf(":%d", *port))
+	if err != nil {
+		return err
+	}
+	defer relay.Close()
+	fmt.Fprintln(out, relay.Stats().Message)
+	fmt.Fprintf(out, "Creator enters this relay address (this PC's public IP:%d) in pescoop, then sends the PESR- code to the friend. Allow UDP %d in the firewall / forward it on this router.\n", *port, *port)
+	deadline := time.Time{}
+	if *seconds > 0 {
+		deadline = time.Now().Add(time.Duration(*seconds) * time.Second)
+	}
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Fprintln(out, "Relay stopped.")
+			return nil
+		case <-tick.C:
+			fmt.Fprintln(out, relay.Stats().Message)
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				return nil
+			}
 		}
 	}
 }

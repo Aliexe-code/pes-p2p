@@ -97,7 +97,7 @@ func TestTwoPeersExchangeInputsAndPing(t *testing.T) {
 	defer guest.Close()
 
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && !host.Stats().Connected {
+	for time.Now().Before(deadline) && !(host.Stats().Connected && guest.Stats().Connected) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !host.Stats().Connected || !guest.Stats().Connected {

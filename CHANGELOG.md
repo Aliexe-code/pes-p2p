@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.7 - 2026-12-30
+- NAT 0-packets fix: creator listening 27513 with STUN public
+  port 54637 proved NAT remapping; creator waited passively
+  behind its NAT filter and joiner's connected socket dropped
+  replies from a different source port. Now: UPnP + NAT-PMP
+  automatic router mapping (concurrent), two-STUN exact NAT
+  classification, punch code simultaneous open, predicted-port
+  hello spray, unconnected socket accepting any source port from
+  friend IP, exact NAT/mapping/firewall diagnostics.
+- Relay fallback in same exe: `pescoop relay` UDP forwarder,
+  PESR- room codes, GUI relay field + punch paste. For
+  CGNAT/symmetric both sides. See docs/nat-relay.md.
+
 ## 0.2.6 - 2026-12-30
 - Guest join NetworkError fixed: create/join are async (202 at
   once, progress via status), so STUN/NAT/ViGEmBus setup can no

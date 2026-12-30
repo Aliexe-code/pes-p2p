@@ -70,18 +70,23 @@ async function act(path,body){try{const d=await api(path,body);show(d.message||'
 async function actSession(path){try{const d=await api(path,{});
  show(d.message+'\n'+(d.checklist||[]).join('\n'));render()}
  catch(e){show(e.message,true);render()}}
-async function netCreate(){try{const d=await api('/api/netplay/create',{});
+async function netCreate(){const relay=(document.getElementById('relay')||{}).value||'';
+ try{const d=await api('/api/netplay/create',{relay:relay.trim()});
  show(d.message);render()}catch(e){show(e.message,true)}}
 async function netJoin(){const code=document.getElementById('roomcode').value.trim();
  try{const d=await api('/api/netplay/join',{code});show(d.message);render()}
  catch(e){show(e.message,true)}}
 async function netStop(){await act('/api/netplay/stop')}
+async function netPunch(){const code=document.getElementById('punchcode').value.trim();
+ try{const d=await api('/api/netplay/punch',{code});show(d.message);render()}catch(e){show(e.message,true)}}
 function netCard(st){const n=st.netplay,c=st.controller;
  if(st.netplay_pending&&!n)return`<h2>Match together - direct connection</h2>
   <p class="miss">Working on it: opening the room and controller. This updates by itself, do not click again.</p>
   <button class="btn" onclick="netStop()">Cancel</button>`;
  if(st.netplay_error&&!n)return`<h2>Match together - direct connection</h2>
   <p class="miss">${esc(st.netplay_error)}</p>
+  <label style="display:block;margin-top:12px">Relay address (only if direct fails; someone runs pescoop relay)</label>
+  <input id="relay" placeholder="e.g. 203.0.113.9:27514 - leave empty for direct" autocomplete="off">
   <button class="btn" onclick="netCreate()">Create room</button>
   <label style="display:block;margin-top:16px">Or join your friend's room with a fresh code</label>
   <input id="roomcode" placeholder="PES-XXXX..." autocomplete="off">
@@ -89,6 +94,13 @@ function netCard(st){const n=st.netplay,c=st.controller;
  if(n)return`<h2>Match together - direct connection</h2>
   <p class="${n.connected?'ok':'miss'}">${n.connected?'Connected: ':'Waiting: '}${esc(n.message)}</p>
   ${n.room_code?`<p>Room code: <b class="mono" style="font-size:20px">${esc(n.room_code)}</b></p>`:''}
+  ${n.punch_code?`<p>Your punch code (send to room creator if packets stay 0): <b class="mono" style="font-size:18px">${esc(n.punch_code)}</b></p>`:''}
+  ${n.nat_type?`<p class="mono">NAT: ${esc(n.nat_type)}</p>`:''}
+  ${n.port_map?`<p class="mono">Router mapping: ${esc(n.port_map)}</p>`:''}
+  ${!n.connected&&n.role==='creator'?`<label style="display:block;margin-top:12px">Friend's punch code (if packets received stays 0)</label>
+  <input id="punchcode" placeholder="PES-XXXX..." autocomplete="off">
+  <button class="btn" onclick="netPunch()">Punch toward friend</button>
+  <p class="mono">Firewall fix (admin CMD, both PCs): ${esc(n.firewall_fix||'')}</p>`:''}
   <p class="mono">Ping ${Math.round(n.ping_ms)} ms - jitter ${Math.round(n.jitter_ms||0)} ms -
   lockstep delay ${n.delay_frames} frames - redundancy ${n.redundancy||8} -
   inputs in ${n.frames_in} / out ${n.frames_out} - buffer ${n.jitter_depth}</p>
@@ -103,14 +115,15 @@ function netCard(st){const n=st.netplay,c=st.controller;
  return`<h2>Match together - direct connection</h2>
   <p>No streaming, no third-party app: pescoop connects your two games directly.
   One of you creates a room, the other joins with the code. Same team, player 1 + player 2.</p>
+  <label style="display:block;margin-top:12px">Relay address (only if direct fails; someone runs pescoop relay)</label>
+  <input id="relay" placeholder="e.g. 203.0.113.9:27514 - leave empty for direct" autocomplete="off">
   <button class="btn" onclick="netCreate()">Create room</button>
   <label style="display:block;margin-top:16px">Or join your friend's room</label>
   <input id="roomcode" placeholder="PES-XXXX..." autocomplete="off">
   <button class="btn" onclick="netJoin()">Join room</button>
-  <p class="mono">Room codes carry the creator's public address (STUN + NAT hole punching),
-  so no port forwarding is usually needed. Can't connect? Same pescoop version → firewall
-  allows pescoop → wired connection → forward UDP ${27513} on the creator's router.
-  See docs/low-latency.md for the lowest-latency setup.</p>`}
+  <p class="mono">Create tries automatic router mapping (UPnP/NAT-PMP) + STUN hole punching,
+  no manual forwarding usually. If packets stay 0: friend sends punch code, creator pastes it,
+  or create a relay room. See docs/low-latency.md.</p>`}
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 function setupForm(st){const edit=!!st;
