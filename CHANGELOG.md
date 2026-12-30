@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.6 - 2026-12-30
+- Guest join NetworkError fixed: create/join are async (202 at
+  once, progress via status), so STUN/NAT/ViGEmBus setup can no
+  longer hang or wedge the dashboard fetch; netplay no longer
+  holds the mutation lock. Handler/setup panics are recovered
+  and logged, server stays alive. Frontend fetch has a 10s
+  timeout, status retry, and exact errors everywhere: code,
+  failed step, target, packets/hellos, likely cause, exact fix.
+  No generic browser NetworkError is shown anymore.
+
 ## 0.2.5 - 2026-12-30
 - Real PES 2013 save names fixed: ML*.bin careers and OPTION.bin
   option file are now recognised everywhere (setup validation,

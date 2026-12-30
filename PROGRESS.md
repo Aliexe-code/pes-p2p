@@ -2,6 +2,13 @@
 
 ## 2026-12-30
 
+- Guest join NetworkError (TDD): create/join async 202 +
+  netplay_pending/netplay_error in status, netplay off the
+  mutation lock, panic recovery + logs (server stays alive),
+  frontend 10s fetch timeout + status retry, exact errors
+  (code/step/target/packets/hellos/cause/fix), no generic
+  NetworkError. VERSION 0.2.6.
+
 - Urgent real-save fix (TDD): ML*.bin/OPTION.bin recognised
   everywhere via IsCareerSave/IsOptionFile (FL/EDIT variants
   kept); join NAT diagnostics (hellos/packets/waiting/target,

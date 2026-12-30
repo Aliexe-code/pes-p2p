@@ -45,9 +45,26 @@ const TOKEN="__TOKEN__";
 const app=document.getElementById('app'),toast=document.getElementById('toast');
 function show(msg,err){toast.textContent=msg;toast.className=err?'err':'';toast.style.display='block';
  clearTimeout(show.t);show.t=setTimeout(()=>toast.style.display='none',7000)}
-async function api(path,body){const r=await fetch(path,{method:'POST',
- headers:{'Content-Type':'application/json','X-Pescoop-Token':TOKEN},body:JSON.stringify(body||{})});
- const d=await r.json();if(!r.ok)throw new Error(d.error||'Something went wrong');return d}
+function exactFetchError(code,step,cause,fix){return new Error(
+ 'Error ['+code+'] step='+step+' target=pescoop dashboard on this PC (127.0.0.1). Problem: pescoop did not answer. Likely cause: '+cause+'. Exact fix: '+fix+'.')}
+async function fetchJSON(path,opts,step){
+ const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),10000);
+ let r;try{r=await fetch(path,{...opts,signal:ctl.signal})}
+ catch(e){clearTimeout(timer);
+  if(e.name==='AbortError')throw exactFetchError('DASHBOARD_TIMEOUT',step,
+   'pescoop.exe is busy, blocked, or was closed while this page stayed open',
+   'check the pescoop.exe window is still open, reload this page, then try once more; if it repeats, restart pescoop.exe');
+  throw exactFetchError('DASHBOARD_UNREACHABLE',step,
+   'pescoop.exe stopped or crashed, so this page has nothing to talk to (this is what the browser calls NetworkError)',
+   'restart pescoop.exe, open the new dashboard address it prints, and join again with a fresh room code')}
+ clearTimeout(timer);
+ let d;try{d=await r.json()}catch(e){throw exactFetchError('DASHBOARD_BAD_REPLY',step,
+  'pescoop answered with something that is not dashboard data (HTTP '+r.status+')',
+  'reload this page; if it repeats, restart pescoop.exe')}
+ if(!r.ok)throw new Error(d.error||exactFetchError('DASHBOARD_HTTP_'+r.status,step,'pescoop refused the request','reload this page and try again').message);
+ return d}
+async function api(path,body){return fetchJSON(path,{method:'POST',
+ headers:{'Content-Type':'application/json','X-Pescoop-Token':TOKEN},body:JSON.stringify(body||{})},'POST '+path)}
 async function act(path,body){try{const d=await api(path,body);show(d.message||'Done');render()}
  catch(e){show(e.message,true);render()}}
 async function actSession(path){try{const d=await api(path,{});
@@ -60,6 +77,15 @@ async function netJoin(){const code=document.getElementById('roomcode').value.tr
  catch(e){show(e.message,true)}}
 async function netStop(){await act('/api/netplay/stop')}
 function netCard(st){const n=st.netplay,c=st.controller;
+ if(st.netplay_pending&&!n)return`<h2>Match together - direct connection</h2>
+  <p class="miss">Working on it: opening the room and controller. This updates by itself, do not click again.</p>
+  <button class="btn" onclick="netStop()">Cancel</button>`;
+ if(st.netplay_error&&!n)return`<h2>Match together - direct connection</h2>
+  <p class="miss">${esc(st.netplay_error)}</p>
+  <button class="btn" onclick="netCreate()">Create room</button>
+  <label style="display:block;margin-top:16px">Or join your friend's room with a fresh code</label>
+  <input id="roomcode" placeholder="PES-XXXX..." autocomplete="off">
+  <button class="btn" onclick="netJoin()">Join room</button>`;
  if(n)return`<h2>Match together - direct connection</h2>
   <p class="${n.connected?'ok':'miss'}">${n.connected?'Connected: ':'Waiting: '}${esc(n.message)}</p>
   ${n.room_code?`<p>Room code: <b class="mono" style="font-size:20px">${esc(n.room_code)}</b></p>`:''}
@@ -70,6 +96,7 @@ function netCard(st){const n=st.netplay,c=st.controller;
   <p class="mono">Your pad ${c.local_connected?'connected (slot '+c.local_index+')':'not connected'} -
   virtual pad ${c.virtual_ready?'ready':'unavailable'}${c.stale?' - friend silent, pad neutral':''} -
   controller frames sent ${c.frames_sent} / received ${c.frames_received}</p>`:''}
+  ${st.netplay_error?`<p class="miss">${esc(st.netplay_error)}</p>`:''}
   <p>Both load the same Master League in PES 2013, same team: creator is player 1, joiner is player 2.
   Plug your pad in before creating/joining the room.</p>
   <button class="btn" onclick="netStop()">Disconnect</button>`;
@@ -124,7 +151,9 @@ function hero(st){
   <p class="hint">Backs up your save, pulls the latest shared career, takes the turn - one click.</p>`}
 
 async function render(){
- const st=await (await fetch('/api/status')).json();
+ let st;try{st=await fetchJSON('/api/status',{},'GET /api/status')}
+ catch(e){try{st=await fetchJSON('/api/status',{},'GET /api/status (retry)')}
+  catch(e2){show(e2.message,true);return}}
  if(!st.configured)return setupView();
  const career=st.career||{saves:[],last_backup:'',sync_message:''};
  const files=(career.saves||[]).map(f=>`<li><b>${esc(f.name)}</b> - ${esc(f.size)} - saved ${esc(f.age)}

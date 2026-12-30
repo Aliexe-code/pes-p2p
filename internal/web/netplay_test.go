@@ -15,8 +15,10 @@ func TestNetplayCreateJoinStopViaGUI(t *testing.T) {
 	// CI sandboxes: assert create + code + status, and join error
 	// is friendly if unreachable. Full UDP exchange is covered in
 	// internal/netplay loopback tests.
+	// Create is async (STUN/driver setup must not hang the fetch):
+	// 202 at once, room code arrives via /api/status.
 	rec := post(t, host, "/api/netplay/create", `{"port":0,"stun":"off"}`, true)
-	if rec.Code != 200 {
+	if rec.Code != 202 {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
 	}
 	var created struct {
@@ -26,8 +28,19 @@ func TestNetplayCreateJoinStopViaGUI(t *testing.T) {
 			Role     string `json:"role"`
 		} `json:"netplay"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var st Status
+		json.Unmarshal(get(t, host, "/api/status").Body.Bytes(), &st)
+		if st.Netplay != nil && !st.NetplayPending {
+			created.Netplay.RoomCode = st.Netplay.RoomCode
+			created.Netplay.Role = st.Netplay.Role
+			break
+		}
+		if st.NetplayError != "" || time.Now().After(deadline) {
+			t.Fatalf("room never created: %+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !strings.HasPrefix(created.Netplay.RoomCode, "PES-") || created.Netplay.Role != "creator" {
 		t.Fatalf("created %+v", created)
@@ -56,5 +69,4 @@ func TestNetplayCreateJoinStopViaGUI(t *testing.T) {
 		strings.Contains(rec.Body.String(), created.Netplay.RoomCode) {
 		t.Fatalf("status should clear room+controller after stop: %s", rec.Body.String())
 	}
-	_ = time.Now
 }
