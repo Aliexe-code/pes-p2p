@@ -300,8 +300,28 @@ func readLockFile(path string) (Lock, bool, error) {
 	return lk, true, nil
 }
 
-// SaveFiles lists the career files we manage: FL*.bin (Master League)
-// and EDIT.bin (option file). Everything else is left alone.
+// IsCareerSave reports whether name is a Master League career file.
+// Real PES 2013 folders use ML01.bin (Ali's PC, 2026-12-30); some
+// patches/versions use FL*.bin. Both are careers.
+func IsCareerSave(name string) bool {
+	upper := strings.ToUpper(name)
+	return strings.HasSuffix(upper, ".BIN") &&
+		(strings.HasPrefix(upper, "ML") || strings.HasPrefix(upper, "FL"))
+}
+
+// IsOptionFile reports whether name is the PES option file:
+// OPTION.bin on stock PES 2013, EDIT.bin on some patches.
+func IsOptionFile(name string) bool {
+	upper := strings.ToUpper(name)
+	return upper == "OPTION.BIN" || upper == "EDIT.BIN"
+}
+
+// IsSaveFile reports whether name is any file pescoop manages.
+func IsSaveFile(name string) bool { return IsCareerSave(name) || IsOptionFile(name) }
+
+// SaveFiles lists the career files we manage: ML*.bin / FL*.bin
+// (Master League) and OPTION.bin / EDIT.bin (option file).
+// Everything else is left alone.
 func SaveFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -314,13 +334,12 @@ func SaveFiles(dir string) ([]string, error) {
 			continue // symlinks/devices/fifos are never career saves
 		}
 		name := e.Name()
-		upper := strings.ToUpper(name)
-		if upper == "EDIT.BIN" || (strings.HasPrefix(upper, "FL") && strings.HasSuffix(upper, ".BIN")) {
+		if IsSaveFile(name) {
 			names = append(names, name)
 		}
 	}
 	if len(names) > 64 {
-		return nil, fmt.Errorf("too many save files (%d) in %s. Fix: a real PES save folder has a handful; remove stray FL*.bin files", len(names), dir)
+		return nil, fmt.Errorf("too many save files (%d) in %s. Fix: a real PES save folder has a handful; remove stray ML*.bin/FL*.bin files", len(names), dir)
 	}
 	sort.Strings(names)
 	return names, nil
@@ -602,15 +621,15 @@ func Doctor(cfg Config) []Check {
 	names, _ := SaveFiles(cfg.SaveDir)
 	fl, edit := false, false
 	for _, n := range names {
-		if strings.HasPrefix(n, "FL") {
+		if IsCareerSave(n) {
 			fl = true
 		}
-		if n == "EDIT.bin" {
+		if IsOptionFile(n) {
 			edit = true
 		}
 	}
-	add("master-league-save", fl, "FL*.bin in save dir")
-	add("option-file", edit, "EDIT.bin in save dir")
+	add("master-league-save", fl, "ML*.bin (or FL*.bin) in save dir")
+	add("option-file", edit, "OPTION.bin (or EDIT.bin) in save dir")
 	if info, err := os.Stat(cfg.SyncDir); err == nil && info.IsDir() {
 		add("sync-dir", true, cfg.SyncDir)
 	} else {
@@ -626,14 +645,15 @@ func Doctor(cfg Config) []Check {
 	// Direct P2P netplay (no streaming, no third party): pescoop
 	// itself connects both games. The friend's inputs arrive over
 	// UDP and are fed to PES as a virtual Xbox 360 pad, which needs
-	// the ViGEmBus driver (bundled with our installer) and XInput.
+	// the ViGEmBus driver (installed separately; the pescoop zip
+	// does not include it) and XInput.
 	type probe struct {
 		name, detail string
 		bins         []string
 		paths        []string
 	}
 	probes := []probe{
-		{"vigembus", "ViGEmBus virtual controller driver: lets pescoop feed your friend's inputs to PES 2013 as the other player (virtual Xbox 360 pad). Fix if missing: reinstall pescoop (driver is bundled in the installer) or install ViGEmBus 1.22.0, then restart pescoop",
+		{"vigembus", "ViGEmBus virtual controller driver: lets pescoop feed your friend's inputs to PES 2013 as the other player (virtual Xbox 360 pad). Fix if missing: install ViGEmBus 1.22.0 separately (the pescoop download is just the exe, it does not include the driver), restart Windows if asked, then restart pescoop",
 			nil, []string{`C:\Windows\System32\drivers\ViGEmBus.sys`}},
 		{"xinput", "XInput (built into Windows): PES 2013 reads the virtual pad through it. Fix if missing: update Windows; do not delete xinput DLLs from System32",
 			nil, []string{`C:\Windows\System32\xinput1_3.dll`, `C:\Windows\System32\xinput1_4.dll`}},

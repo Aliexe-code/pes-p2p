@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.5 - 2026-12-30
+- Real PES 2013 save names fixed: ML*.bin careers and OPTION.bin
+  option file are now recognised everywhere (setup validation,
+  inspect, backup, session sync, doctor, GUI), alongside the
+  FL*.bin/EDIT.bin patch variants. Ali's ML01.bin + OPTION.bin
+  folder no longer reads as "no ML career".
+- Join diagnostics: waiting time, hellos sent, packets received,
+  target address, and concrete fixes (firewall both PCs, swap
+  room creator, forward UDP 27513). Early hello burst for NAT
+  punch. Creator waiting message shows packets received too.
+- ViGEmBus wording corrected: the driver is NOT in the pescoop
+  download; install ViGEmBus 1.22.0 separately.
+
 ## 0.2.4 - 2026-12-30
 - Fix a wrong setup without starting over: dashboard Setup card
   with Edit setup (prefilled form) and Reset setup (confirm first),

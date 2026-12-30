@@ -13,5 +13,5 @@ func OpenLocal(index int) (Source, error) {
 }
 
 func OpenVirtual() (Sink, error) {
-	return nil, errors.New("the virtual Xbox 360 pad needs Windows and the ViGEmBus driver. Fix: run pescoop on the Windows PC with PES 2013; if ViGEmBus is missing there, reinstall pescoop (driver bundled in the installer) or install ViGEmBus 1.22.0, then restart pescoop")
+	return nil, errors.New("the virtual Xbox 360 pad needs Windows and the ViGEmBus driver. Fix: run pescoop on the Windows PC with PES 2013; if ViGEmBus is missing there, install ViGEmBus 1.22.0 separately (not included in the pescoop download), then restart pescoop")
 }

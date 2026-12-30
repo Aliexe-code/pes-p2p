@@ -483,7 +483,12 @@ type Stats struct {
 	JitterDepth    int     `json:"jitter_depth"`
 	Duplicates     int     `json:"duplicates"`
 	Repeats        int     `json:"repeats"`
-	Message        string  `json:"message"`
+	// Diagnostics for a stuck join/wait: how long, how many
+	// hellos we sent, how many valid room packets arrived.
+	WaitingSeconds int    `json:"waiting_seconds"`
+	HellosSent     uint64 `json:"hellos_sent"`
+	PacketsIn      uint64 `json:"packets_in"`
+	Message        string `json:"message"`
 }
 
 // Peer is one end of the P2P connection. Goroutines: one receive
@@ -507,6 +512,9 @@ type Peer struct {
 	lastSeen       time.Time
 	framesIn       uint64
 	framesOu       uint64
+	hellosSent     uint64
+	packetsIn      uint64
+	startedAt      time.Time
 	recent         []Frame // redundancy ring, newest last
 	publicEndpoint string  // STUN result in the room code, if any
 	endpointNote   string  // friendly creator message about the code
@@ -563,6 +571,25 @@ func JoinWithOptions(ctx context.Context, code, name string, opts Options) (*Pee
 		p.Close()
 		return nil, fmt.Errorf("could not reach your friend at %s. Fix: check they created the room, Windows Firewall allows pescoop, and you are on the same LAN/VPN or the UDP port %d is forwarded", remote, room.Port)
 	}
+	// Early hello burst (50/100/200ms) on top of the 250ms
+	// retransmit: more chances for both NAT filters to open in
+	// the first second, when the creator's replies start coming.
+	go func() {
+		for _, d := range []time.Duration{50, 100, 200} {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(d * time.Millisecond):
+			}
+			p.mu.Lock()
+			connected := p.connectedLocked()
+			p.mu.Unlock()
+			if connected {
+				return
+			}
+			_ = p.send(Packet{Kind: KindHello, Name: name})
+		}
+	}()
 	return p, nil
 }
 
@@ -592,7 +619,8 @@ func listen(ctx context.Context, addr, name, role string, player uint8, token ui
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	p := &Peer{conn: conn, token: token, player: player, role: role, name: name,
-		remote: remote, jitter: NewJitterBuffer(256), frames: make(chan Frame, 256), cancel: cancel}
+		remote: remote, jitter: NewJitterBuffer(256), frames: make(chan Frame, 256), cancel: cancel,
+		startedAt: time.Now()}
 	p.dscpOK.Store(tuneSocket(conn))
 	if remote != nil {
 		p.dial = conn
@@ -672,6 +700,11 @@ func (p *Peer) send(pkt Packet) error {
 	p.mu.Unlock()
 	if remote == nil {
 		return fmt.Errorf("your friend has not joined yet. Fix: send them the room code and wait for Connected")
+	}
+	if pkt.Kind == KindHello {
+		p.mu.Lock()
+		p.hellosSent++
+		p.mu.Unlock()
 	}
 	pkt.Token, pkt.Player = p.token, p.player
 	if pkt.SentAt.IsZero() {
@@ -775,6 +808,9 @@ func (p *Peer) recvLoop(ctx context.Context) {
 		if err != nil || pkt.Token != p.token {
 			continue // not our room; ignore silently
 		}
+		p.mu.Lock()
+		p.packetsIn++
+		p.mu.Unlock()
 		// Only a hello may claim/move the peer endpoint: one stray
 		// or spoofed packet of another kind must not hijack the
 		// room. Re-migration (NAT rebinding) is allowed on hello
@@ -915,7 +951,9 @@ func (p *Peer) Stats() Stats {
 		Redundancy:     redundancyWindow(p.est.rtt, p.est.jitter, p.jitter.Repeats()),
 		DSCPEF:         p.dscpOK.Load(),
 		FramesIn:       p.framesIn, FramesOut: p.framesOu, JitterDepth: p.jitter.Depth(),
-		Duplicates: p.jitter.Duplicates(), Repeats: p.jitter.Repeats()}
+		Duplicates: p.jitter.Duplicates(), Repeats: p.jitter.Repeats(),
+		WaitingSeconds: int(time.Since(p.startedAt).Seconds()),
+		HellosSent:     p.hellosSent, PacketsIn: p.packetsIn}
 	if p.remote != nil {
 		st.PeerAddr = p.remote.String()
 	}
@@ -925,11 +963,12 @@ func (p *Peer) Stats() Stats {
 	case connected:
 		st.Message = fmt.Sprintf("Connected. Ping %.1f ms, jitter %.1f ms, lockstep delay %d frames.", st.PingMS, st.JitterMS, st.DelayFrames)
 	case p.role == "creator" && p.endpointNote != "":
-		st.Message = p.endpointNote
+		st.Message = fmt.Sprintf("%s Waiting %ds, %d packet(s) received so far. If your friend joined and this stays: allow pescoop.exe through Windows Firewall on BOTH PCs (UDP), keep this room open, and if it still fails swap who creates the room, or forward UDP %d on the creator's router.", p.endpointNote, st.WaitingSeconds, st.PacketsIn, DefaultPort)
 	case p.role == "creator":
-		st.Message = "Room created. Send the code to your friend and wait for them to join."
+		st.Message = fmt.Sprintf("Room created. Send the code to your friend and wait for them to join. Waiting %ds, %d packet(s) received.", st.WaitingSeconds, st.PacketsIn)
 	default:
-		st.Message = fmt.Sprintf("Joining… sending hello every 250ms to punch through NAT. If this stays, check the code, that your friend's room is open, and Windows Firewall; if the creator is behind symmetric NAT/CGNAT, forwarding UDP %d on their router is the fix (relay support is future work).", DefaultPort)
+		target := st.PeerAddr
+		st.Message = fmt.Sprintf("Joining %s: sent %d hello(s) in %ds, received %d packet(s) back. Both sides must send to punch through NAT, so keep your friend's room open. If this stays over 30s: 1) check the code is the newest one, 2) allow pescoop.exe in Windows Firewall on BOTH PCs, 3) swap who creates the room (the other NAT may punch through), 4) creator forwards UDP %d on their router; symmetric NAT/CGNAT on the creator side needs that forward (relay support is future work).", target, st.HellosSent, st.WaitingSeconds, st.PacketsIn, DefaultPort)
 	}
 	return st
 }

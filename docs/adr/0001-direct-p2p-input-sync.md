@@ -7,7 +7,7 @@ pescoop connects both PES 2013 instances directly: UDP peer-to-peer,
 room code, timestamped controller frames, jitter buffer,
 delay-based lockstep, checkpoint-hash desync detection. The
 friend's inputs are fed to PES as a virtual Xbox 360 pad
-(ViGEmBus, bundled in installer). Career save sync + turn lock
+(ViGEmBus, installed separately; not in the pescoop zip). Career save sync + turn lock
 unchanged. No streaming, no third-party app, no voice in v1.
 
 ## Alternatives rejected

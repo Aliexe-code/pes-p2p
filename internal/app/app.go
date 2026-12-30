@@ -35,7 +35,7 @@ Commands:
   lock    [--force]        take the turn (only one player plays the career)
   unlock  [--force]        release the turn after saving + syncing
   status                   who holds the turn, save files and hashes
-  backup  [--label NAME]   dated copy of FL*.bin/EDIT.bin with manifest
+  backup  [--label NAME]   dated copy of ML*.bin/FL*.bin/OPTION.bin/EDIT.bin with manifest
   sync-check --against DIR compare save hashes with another folder
   doctor                   check save dir, ViGEmBus, XInput, PES 2013
   netplay create [--port N] [--stun off|host:port,...] [--no-controller]
@@ -285,7 +285,7 @@ func cmdStatus(cfg coop.Config, out io.Writer) error {
 		return err
 	}
 	if len(manifest.Files) == 0 {
-		fmt.Fprintln(out, "save files: none (no FL*.bin/EDIT.bin yet - create the Master League first)")
+		fmt.Fprintln(out, "save files: none (no ML*.bin/FL*.bin/OPTION.bin/EDIT.bin yet - create the Master League first)")
 		return nil
 	}
 	for _, name := range sortedKeys(manifest.Files) {
@@ -357,7 +357,7 @@ func cmdDoctor(cfg coop.Config, out io.Writer) error {
 		fmt.Fprintf(out, "[%s] %-20s %s\n", mark, c.Name, c.Detail)
 	}
 	if failed > 0 {
-		fmt.Fprintf(out, "%d check(s) need attention. Direct netplay needs: PES 2013 (same patch both PCs), ViGEmBus driver (bundled in installer), XInput. No streaming apps.\n", failed)
+		fmt.Fprintf(out, "%d check(s) need attention. Direct netplay needs: PES 2013 (same patch both PCs), ViGEmBus driver (install 1.22.0 separately; not in the pescoop zip), XInput. No streaming apps.\n", failed)
 	}
 	return nil
 }
@@ -448,14 +448,14 @@ func cmdDiffSaves(args []string, out io.Writer) error {
 
 func cmdFundsScan(args []string, out io.Writer) error {
 	if len(args) < 1 || len(args) > 3 {
-		return fmt.Errorf("funds-scan needs a save file. Fix: pescoop funds-scan FL01.bin [min max], e.g. pescoop funds-scan FL01.bin 1000000 500000000")
+		return fmt.Errorf("funds-scan needs a save file. Fix: pescoop funds-scan ML01.bin [min max], e.g. pescoop funds-scan ML01.bin 1000000 500000000")
 	}
 	minV, maxV := uint32(1_000_000), uint32(500_000_000)
 	if len(args) == 3 {
 		lo, err1 := strconv.ParseUint(args[1], 10, 32)
 		hi, err2 := strconv.ParseUint(args[2], 10, 32)
 		if err1 != nil || err2 != nil {
-			return fmt.Errorf("funds amounts must be plain numbers. Fix: pescoop funds-scan FL01.bin 1000000 500000000")
+			return fmt.Errorf("funds amounts must be plain numbers. Fix: pescoop funds-scan ML01.bin 1000000 500000000")
 		}
 		minV, maxV = uint32(lo), uint32(hi)
 	}
@@ -468,7 +468,7 @@ func cmdFundsScan(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "  offset %d: %d (%s-endian)\n", c.Offset, c.Value, c.Endian)
 	}
 	if len(cands) == 0 {
-		fmt.Fprintln(out, "  none in that range. Fix: widen the range or check this is the Master League FL*.bin file.")
+		fmt.Fprintln(out, "  none in that range. Fix: widen the range or check this is the Master League ML*.bin/FL*.bin file.")
 	}
 	return nil
 }

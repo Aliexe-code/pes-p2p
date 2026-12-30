@@ -5,7 +5,7 @@ static binary. Direct P2P netplay: pescoop itself connects both
 games (UDP input sync, room code, lockstep). NO streaming, no
 third-party app (Ali, grill-with-docs 2026-12-30; CONTEXT.md,
 docs/adr/0001). Career: save sync + turn lock. Virtual pad via
-ViGEmBus bundled in installer. Never modifies the save format.
+ViGEmBus installed separately (not in the pescoop zip). Never modifies the save format.
 
 ## Workflow (Matt Pocock skills)
 

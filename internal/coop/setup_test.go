@@ -15,7 +15,7 @@ func TestValidateSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "FL*.bin") {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "ML*.bin") {
 		t.Fatalf("warnings: %v", warnings)
 	}
 	os.WriteFile(filepath.Join(save, "EDIT.bin"), []byte("x"), 0o600)

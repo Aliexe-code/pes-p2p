@@ -162,7 +162,7 @@ func OpenVirtual() (Sink, error) {
 
 	version := encodeCheckVersion()
 	if err := p.ioctl(ioctlCheckVersion, version[:]); err != nil {
-		return fail(fmt.Errorf("the ViGEmBus driver answered but rejected pescoop's protocol version (%v). Fix: install ViGEmBus 1.22.0 (the version pescoop bundles), restart Windows, then try again", err))
+		return fail(fmt.Errorf("the ViGEmBus driver answered but rejected pescoop's protocol version (%v). Fix: install ViGEmBus 1.22.0 (the version pescoop expects), restart Windows, then try again", err))
 	}
 
 	// Claim the first free serial slot (1..16); a busy slot means
@@ -209,7 +209,7 @@ func openBusDevice() (syscall.Handle, error) {
 	getDetail := setupapi.NewProc("SetupDiGetDeviceInterfaceDetailW")
 	destroyList := setupapi.NewProc("SetupDiDestroyDeviceInfoList")
 
-	notInstalled := fmt.Errorf("the ViGEmBus virtual controller driver is not installed, so your friend's inputs cannot reach PES as player 2. Fix: reinstall pescoop (the driver is bundled in the installer) or install ViGEmBus 1.22.0, restart Windows if asked, then reconnect the room. No ViGEmClient.dll is needed; pescoop talks to the driver directly")
+	notInstalled := fmt.Errorf("the ViGEmBus virtual controller driver is not installed, so your friend's inputs cannot reach PES as player 2. Fix: install ViGEmBus 1.22.0 separately (the pescoop download is just the exe and does not include the driver), restart Windows if asked, then reconnect the room. No ViGEmClient.dll is needed; pescoop talks to the driver directly")
 
 	set, _, _ := getClassDevs.Call(uintptr(unsafe.Pointer(&vigemGUID)), 0, 0,
 		digcfPresent|digcfDeviceInterface)

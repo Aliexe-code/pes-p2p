@@ -285,7 +285,7 @@ func (e *Engine) Status() Status {
 	case e.sink == nil && e.opts.SinkError != "":
 		parts = append(parts, e.opts.SinkError)
 	case e.sink == nil:
-		parts = append(parts, "Virtual pad unavailable, so your friend's inputs cannot reach PES yet. Fix: install ViGEmBus 1.22.0 (bundled in the pescoop installer), then reconnect the room.")
+		parts = append(parts, "Virtual pad unavailable, so your friend's inputs cannot reach PES yet. Fix: install ViGEmBus 1.22.0 separately (not included in the pescoop download), then reconnect the room.")
 	case e.submitErr != "":
 		parts = append(parts, e.submitErr)
 	}

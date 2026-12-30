@@ -1,6 +1,7 @@
 package coop
 
-// Save-file intelligence: read-only inspection of FL*.bin/EDIT.bin.
+// Save-file intelligence: read-only inspection of ML*.bin/FL*.bin
+// careers and OPTION.bin/EDIT.bin option files.
 // Research-safe by design: we read headers, sizes, dates, hashes and
 // byte-level differences, and we scan for *candidate* funds values.
 // We never write to a save, never guess-edit offsets, and never
@@ -37,7 +38,7 @@ type SaveInfo struct {
 }
 
 func saveKind(name string) string {
-	if name == "EDIT.bin" {
+	if IsOptionFile(name) {
 		return "option-file"
 	}
 	return "master-league"

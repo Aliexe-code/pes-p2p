@@ -89,7 +89,7 @@ const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&g
 function setupForm(st){const edit=!!st;
  return `<label>Your name</label><input id="player" placeholder="e.g. Ali" autocomplete="name" value="${edit?esc(st.player):''}">
  <label>PES 2013 save folder</label><input id="save" placeholder="C:\\Users\\You\\Documents\\KONAMI\\Pro Evolution Soccer 2013\\save" value="${edit?esc(st.save_dir):''}">
- <small>Where your Master League save lives. It should contain FL*.bin or EDIT.bin.</small>
+ <small>Where your Master League save lives. It should contain ML01.bin and OPTION.bin (some patches: FL*.bin / EDIT.bin).</small>
  <label>Shared folder with your friend</label><input id="sync" placeholder="Same folder you both sync (Syncthing / Drive)" value="${edit?esc(st.sync_dir):''}">
  <small>Leave empty to use the save folder itself.</small>
  <button class="big" onclick="doSetup(${edit})">${edit?'Save changes':'Save and start'}</button>`}

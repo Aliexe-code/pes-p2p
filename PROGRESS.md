@@ -2,6 +2,13 @@
 
 ## 2026-12-30
 
+- Urgent real-save fix (TDD): ML*.bin/OPTION.bin recognised
+  everywhere via IsCareerSave/IsOptionFile (FL/EDIT variants
+  kept); join NAT diagnostics (hellos/packets/waiting/target,
+  firewall/swap-creator/port-forward hints) + early hello burst;
+  ViGEmBus message corrected (driver not in pescoop zip, install
+  1.22.0 separately). VERSION 0.2.5.
+
 - Setup fix/reset (Ali entered wrong /save path, TDD): dashboard
   Setup card Edit setup/Reset setup with confirm, CLI setup/edit/
   reset --yes, config backup before edit/reset, install ID kept,

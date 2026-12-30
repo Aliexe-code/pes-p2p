@@ -3,7 +3,6 @@ package coop
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -28,7 +27,7 @@ func ValidateSetup(cfg Config) (warnings []string, err error) {
 		}
 	}
 	if !hasSaveFiles(cfg.SaveDir) {
-		warnings = append(warnings, "No PES save files (FL*.bin or EDIT.bin) in that folder. "+
+		warnings = append(warnings, "No PES save files (ML*.bin, FL*.bin, OPTION.bin or EDIT.bin) in that folder. "+
 			"If you already saved a career, this is probably the wrong folder: it should end with "+
 			"Documents\\KONAMI\\Pro Evolution Soccer 2013\\save. You can fix it later with Edit setup.")
 	}
@@ -36,12 +35,8 @@ func ValidateSetup(cfg Config) (warnings []string, err error) {
 }
 
 func hasSaveFiles(dir string) bool {
-	for _, pattern := range []string{"FL*.bin", "EDIT.bin"} {
-		if matches, _ := filepath.Glob(filepath.Join(dir, pattern)); len(matches) > 0 {
-			return true
-		}
-	}
-	return false
+	names, err := SaveFiles(dir)
+	return err == nil && len(names) > 0
 }
 
 // backupConfig copies the current config next to itself with a
