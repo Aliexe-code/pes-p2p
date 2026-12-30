@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.9 - 2026-12-30
+- DLL in game folder pivot (ADR-0003): 32-bit dinput8 proxy
+  (dll/, embedded in exe) chains existing patch DLL or SysWOW64,
+  wraps input devices, counts polls/frames, hashes captured
+  state, reports to pescoop over loopback UDP 27515. Observe
+  only, no memory writes. `pescoop dll install|restore|status`,
+  GUI Game DLL card with live connected/frame status.
+
 ## 0.2.8 - 2026-12-30
 - Live sync pivot (ADR-0002): connected inputs were two different
   matches. Creator-authoritative Sync start countdown both PCs,

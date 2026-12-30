@@ -14,8 +14,10 @@ import (
 	"strconv"
 	"time"
 
+	pescoop "pescoop"
 	"pescoop/internal/controller"
 	"pescoop/internal/coop"
+	"pescoop/internal/dllinstall"
 	"pescoop/internal/memscan"
 	"pescoop/internal/netplay"
 	"pescoop/internal/version"
@@ -53,6 +55,9 @@ Commands:
   memscan snapshot OUT [--process pes2013.exe]  READ-ONLY PES memory snapshot
   memscan find FILE i32|f32 VALUE               candidate offsets in snapshot
   memscan narrow BEFORE AFTER i32|f32 OLD NEW   offsets that changed OLD->NEW
+  dll install --game-dir DIR   install dinput8 proxy DLL into game folder
+  dll restore --game-dir DIR   remove proxy, put original DLL back
+  dll status --game-dir DIR    check DLL install state
 
 Matches together: pescoop itself connects both games directly
 (peer-to-peer UDP, room code, no streaming, no third-party app).
@@ -95,6 +100,8 @@ func Run(args []string, out io.Writer) error {
 		return cmdFundsScan(cmdArgs, out)
 	case "memscan":
 		return cmdMemscan(cmdArgs, out)
+	case "dll":
+		return cmdDLL(cmdArgs, out)
 	case "start", "finish", "lock", "unlock", "status", "backup", "sync-check", "doctor", "inspect":
 		cfg, err := coop.LoadConfig(configPath)
 		if err != nil {
@@ -866,4 +873,36 @@ func cmdMemscan(args []string, out io.Writer) error {
 		return nil
 	}
 	return fmt.Errorf("unknown memscan step %q. Fix: snapshot, find, or narrow", args[0])
+}
+
+func cmdDLL(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("dll needs a step. Fix: pescoop dll install --game-dir <folder with pes2013.exe>")
+	}
+	fs := flag.NewFlagSet("dll", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	gameDir := fs.String("game-dir", "", "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *gameDir == "" {
+		return fmt.Errorf("dll %s needs --game-dir. Fix: pescoop dll %s --game-dir <folder with pes2013.exe>", args[0], args[0])
+	}
+	switch args[0] {
+	case "install":
+		if err := dllinstall.Install(*gameDir, pescoop.ProxyDLL); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "DLL installed in %s. Start PES 2013; dashboard DLL card should show Connected with frame counting. Log: pescoop_dll.log in game folder.\n", *gameDir)
+	case "restore":
+		if err := dllinstall.Restore(*gameDir); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "DLL removed from %s, original files restored.\n", *gameDir)
+	case "status":
+		fmt.Fprintln(out, dllinstall.Check(*gameDir).Message)
+	default:
+		return fmt.Errorf("unknown dll step %q. Fix: install, restore, or status", args[0])
+	}
+	return nil
 }

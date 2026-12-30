@@ -22,8 +22,11 @@ import (
 	"sync"
 	"time"
 
+	pescoop "pescoop"
 	"pescoop/internal/controller"
 	"pescoop/internal/coop"
+	"pescoop/internal/dllbridge"
+	"pescoop/internal/dllinstall"
 	"pescoop/internal/netplay"
 	"pescoop/internal/version"
 )
@@ -48,6 +51,10 @@ type Server struct {
 	joinRoom    func(code, name string) (*netplay.Peer, error)
 	createRoom  func(port int, stun, relay, name string) (*netplay.Peer, error)
 	startBridge func(ctx context.Context, peer *netplay.Peer) *controller.Engine
+	dllMu       sync.Mutex
+	dll         *dllbridge.Listener
+	dllErr      string
+	gameDir     string
 }
 
 func New(configPath string) *Server {
@@ -88,6 +95,9 @@ type Status struct {
 	NetplayPending bool               `json:"netplay_pending,omitempty"`
 	NetplayError   string             `json:"netplay_error,omitempty"`
 	Controller     *controller.Status `json:"controller,omitempty"`
+	DLL            *dllbridge.Status  `json:"dll,omitempty"`
+	DLLInstall     string             `json:"dll_install,omitempty"`
+	GameDir        string             `json:"game_dir,omitempty"`
 }
 
 // CareerCard is the save-intelligence card in plain language.
@@ -130,6 +140,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/netplay/stop", s.guardNet(s.netplayStop))
 	mux.HandleFunc("POST /api/netplay/punch", s.guardNet(s.netplayPunch))
 	mux.HandleFunc("POST /api/netplay/sync-start", s.guardNet(s.netplaySyncStart))
+	mux.HandleFunc("POST /api/dll/install", s.guard(s.dllInstall(true)))
+	mux.HandleFunc("POST /api/dll/restore", s.guard(s.dllInstall(false)))
 	return s.recoverWrap(s.hostGuard(mux))
 }
 
@@ -295,6 +307,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		st.Session = "No session running. Press Start session and the latest career is pulled for you."
 	}
 	st.Doctor = coop.Doctor(cfg)
+	st.DLL = s.dllStatus()
+	s.dllMu.Lock()
+	st.GameDir = s.gameDir
+	s.dllMu.Unlock()
+	if st.GameDir != "" {
+		st.DLLInstall = dllinstall.Check(st.GameDir).Message
+	}
 	st.Warnings, _ = coop.ValidateSetup(cfg)
 	s.netMu.Lock()
 	st.NetplayPending, st.NetplayError = s.netPending, s.netError
@@ -720,4 +739,55 @@ func (s *Server) netplaySyncStart(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("pescoop: sync start epoch %d at %s", epoch, start.Format(time.RFC3339Nano))
 	writeJSON(w, 200, map[string]string{"message": "Sync start sent. Both watch countdown, both confirm kick-off at GO. Same save, same team, side select done before countdown."})
+}
+
+// dllStatus lazily starts the loopback bridge listener once.
+func (s *Server) dllStatus() *dllbridge.Status {
+	s.dllMu.Lock()
+	defer s.dllMu.Unlock()
+	if s.dll == nil && s.dllErr == "" {
+		l, err := dllbridge.Listen(dllbridge.DefaultAddr)
+		if err != nil {
+			s.dllErr = err.Error()
+		} else {
+			s.dll = l
+			go l.Serve(context.Background())
+		}
+	}
+	if s.dll == nil {
+		return &dllbridge.Status{Message: "DLL bridge could not start: " + s.dllErr}
+	}
+	st := s.dll.Status()
+	return &st
+}
+
+func (s *Server) dllInstall(install bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			GameDir string `json:"game_dir"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in.GameDir == "" {
+			writeJSON(w, 400, map[string]string{"error": "Game folder is empty. Fix: paste the folder containing pes2013.exe"})
+			return
+		}
+		var err error
+		if install {
+			err = dllinstall.Install(in.GameDir, pescoop.ProxyDLL)
+		} else {
+			err = dllinstall.Restore(in.GameDir)
+		}
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		s.dllMu.Lock()
+		s.gameDir = in.GameDir
+		s.dllMu.Unlock()
+		msg := "DLL restored, original files back."
+		if install {
+			msg = "DLL installed. Close PES if open, start PES 2013, this card should show DLL connected with frame counting."
+		}
+		writeJSON(w, 200, map[string]string{"message": msg})
+	}
 }

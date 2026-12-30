@@ -2,6 +2,11 @@
 
 ## 2026-12-30
 
+- DLL pivot v0.2.9: dinput8 proxy built PE32 (clang i686,
+  system DLL imports only), bridge protocol + installer TDD,
+  GUI DLL card. Next proof on Ali PC: game launches, log +
+  dashboard frame counting; then input substitution ticket.
+
 - Live sync pivot v0.2.8: creator Sync start epoch+ack, applied
   delay queue, Align at GO, state checkpoints, memscan read-only.
   Root causes: delay never applied, no sync epoch, ML side select

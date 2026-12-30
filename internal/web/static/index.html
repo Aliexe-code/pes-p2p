@@ -205,6 +205,13 @@ async function render(){
     ['Close PES, then Finish session above (shares career + releases turn)',false],
     ['Wait for syncing to finish before your friend starts',false]].map(([x,done])=>
    `<label class="check"><input type="checkbox" ${done?'checked':''}> ${x}</label>`).join('')}</section>
+ <section class="card"><h2>Game DLL - inside PES</h2>
+  <p>${esc(st.dll?st.dll.message:'DLL status unknown')}</p>
+  ${st.dll_install?`<p>${esc(st.dll_install)}</p>`:''}
+  <input id="gamedir" placeholder="Game folder with pes2013.exe" value="${esc(st.game_dir||'')}">
+  <button class="btn" onclick="act('/api/dll/install',{game_dir:gamedir.value.trim()})">Install DLL</button>
+  <button class="btn" onclick="act('/api/dll/restore',{game_dir:gamedir.value.trim()})">Restore original</button>
+  <p>Close PES before install/restore. Existing patch DLL is chained, not deleted.</p></section>
  <section class="card"><h2>Setup health</h2><ul>${doctor}</ul></section>
  ${setupCard(st)}`;
 }
